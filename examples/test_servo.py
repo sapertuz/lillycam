@@ -16,10 +16,15 @@ Usage:
 import argparse
 import sys
 import time
+from pathlib import Path
 
 from rpi_hardware_pwm import HardwarePWM
 
-from lillycam import pins
+# Run straight from a clone (python examples/test_servo.py) without installing
+# the package: put the repo root on sys.path before importing lillycam.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from lillycam import pins  # noqa: E402
 
 _PULSE_MIN = 500   # us at 0 deg
 _PULSE_MAX = 2500  # us at 180 deg
