@@ -94,7 +94,7 @@ The diagram below shows the complete 40-pin header allocation:
 ### Install
 
 ```bash
-sudo apt install -y python3-picamera2
+sudo apt install -y python3-picamera2 libportaudio2
 git clone https://github.com/sapertuz/lillycam.git
 cd lillycam
 python3 -m venv --system-site-packages .venv
