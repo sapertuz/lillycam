@@ -18,10 +18,15 @@ Usage:
 import argparse
 import sys
 import time
+from pathlib import Path
 
 import RPi.GPIO as GPIO
 
-from lillycam import pins
+# Run straight from a clone (python examples/test_stepper.py) without installing
+# the package: put the repo root on sys.path before importing lillycam.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from lillycam import pins  # noqa: E402
 
 
 # Half-step sequence for ULN2003 (IN1, IN2, IN3, IN4)

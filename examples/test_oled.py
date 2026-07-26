@@ -12,9 +12,14 @@ Usage:
 import argparse
 import sys
 import time
+from pathlib import Path
 
-from lillycam import pins
-from lillycam.display import Display
+# Run straight from a clone (python examples/test_oled.py) without installing
+# the package: put the repo root on sys.path before importing lillycam.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from lillycam import pins  # noqa: E402
+from lillycam.display import Display  # noqa: E402
 
 
 def main() -> None:

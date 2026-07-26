@@ -10,11 +10,10 @@ readme = "readme.md"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Sergio Pertuz" }]
 requires-python = ">=3.11"
+# Kept in sync with requirements.txt. picamera2 is deliberately absent (install it
+# from apt and create the venv with --system-site-packages, see docs/pi-setup.md).
 dependencies = [
     "flask>=3.0",
-    "pigpio>=1.78",
-    "picamera2>=0.3",
-    "RPi.GPIO>=0.7",
     "gpiozero>=2.0",
     "luma.oled>=3.13",
     "luma.core>=2.4",
@@ -22,6 +21,8 @@ dependencies = [
     "sounddevice>=0.4",
     "numpy>=1.26",
     "python-dotenv>=1.0",
+    "rpi-lgpio",
+    "rpi-hardware-pwm>=0.2",
 ]
 
 [project.optional-dependencies]

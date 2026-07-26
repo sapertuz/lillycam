@@ -10,6 +10,11 @@ Usage:
 
 import argparse
 import sys
+from pathlib import Path
+
+# Run straight from a clone (python examples/test_audio_loopback.py) without
+# installing the package: put the repo root on sys.path before importing lillycam.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def main() -> None:
