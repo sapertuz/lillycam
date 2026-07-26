@@ -70,10 +70,12 @@ sudo i2cdetect -y 1  # should show 0x3c
 ## 6. Install LillyCam
 
 picamera2 and libcamera are system libraries - install them with apt (this also
-pulls in a matching numpy):
+pulls in a matching numpy). `libportaudio2` is the C library that the `sounddevice`
+package binds to (pip installs only the binding, not the library, so mic and
+speaker fail with `OSError: PortAudio library not found` without it):
 ```bash
 sudo apt update
-sudo apt install -y python3-picamera2
+sudo apt install -y python3-picamera2 libportaudio2
 ```
 
 Clone, create the venv **with `--system-site-packages`** so it can see the system
