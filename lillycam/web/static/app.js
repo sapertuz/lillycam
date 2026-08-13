@@ -2,21 +2,27 @@
 
 // --- PWA service worker ---
 // Registering it makes the app installable ("Add to Home Screen") and is the
-// prerequisite for Web Push. Harmless where unsupported. Scope "/" needs the
-// worker served from the root (see the /sw.js Flask route).
+// prerequisite for Web Push. Harmless where unsupported.
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
     navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
   });
 }
 
+// UI state lives on <body data-state="napping|watching|locked">. CSS swaps the
+// status pill, viewport, wake-button label and lock overlay off it, so app.js
+// only has to set the state and the stream src.
+const body = document.body;
+function setState(s) { body.dataset.state = s; }
+
 // --- Single-connection control ---
 // Only one device controls LillyCam at a time. We claim a slot on load, keep it
-// alive with heartbeats, and release it on unload. A second device sees a lock
-// screen and can force a takeover.
+// alive with heartbeats, and release it on unload. A second device sees the lock
+// overlay and can force a takeover.
 const lockTitle = document.getElementById("lock-title");
 const lockSub = document.getElementById("lock-sub");
 const btnTake = document.getElementById("btn-take");
+const streamImg = document.getElementById("stream");
 let haveControl = false;
 let heartbeatTimer = null;
 let statusTimer = null;
@@ -30,15 +36,14 @@ async function claim(force) {
     });
     const d = await res.json();
     if (d.granted) showControl();
-    else showLocked("LillyCam is in use", "by another device");
+    else showLocked("LillyCam is in use by another device", "Someone else is watching Lilly right now.");
   } catch {
-    showLocked("Connection problem", "retrying…");
+    showLocked("Connection problem", "Reaching LillyCam… retrying.");
   }
 }
 
 function showControl() {
   haveControl = true;
-  document.body.classList.remove("locked");
   stopStatusPolling();
   startHeartbeat();
   initController();  // sync camera state now that we hold control
@@ -46,7 +51,7 @@ function showControl() {
 
 function showLocked(title, sub) {
   haveControl = false;
-  document.body.classList.add("locked");
+  setState("locked");
   lockTitle.textContent = title;
   lockSub.textContent = sub;
   stopHeartbeat();
@@ -59,7 +64,7 @@ function startHeartbeat() {
   heartbeatTimer = setInterval(async () => {
     try {
       const res = await fetch("/session/heartbeat", { method: "POST" });
-      if (res.status === 423) showLocked("You were disconnected", "another device took control");
+      if (res.status === 423) showLocked("You were disconnected", "Another device took control of Lilly.");
     } catch { /* ignore a transient miss; next beat re-checks */ }
   }, 5000);
 }
@@ -70,7 +75,7 @@ function startStatusPolling() {
   statusTimer = setInterval(async () => {
     try {
       const d = await (await fetch("/session/status")).json();
-      if (!d.in_use) lockSub.textContent = "now free — tap Take Control";
+      if (!d.in_use) lockSub.textContent = "Now free — tap Take Control.";
     } catch { /* ignore */ }
   }, 3000);
 }
@@ -83,28 +88,17 @@ window.addEventListener("pagehide", () => {
   if (haveControl && navigator.sendBeacon) navigator.sendBeacon("/session/release");
 });
 
-// --- Camera wake / sleep ---
+// --- Camera wake / snooze ---
 const camToggle = document.getElementById("btn-cam-toggle");
-const streamWrap = document.getElementById("stream-wrap");
-const streamImg = document.getElementById("stream");
-const camBadge = document.getElementById("cam-badge");
 let camOn = false;
 
 function renderCam() {
   if (camOn) {
-    streamWrap.classList.add("is-on");
     streamImg.src = "/stream?ts=" + Date.now();  // cache-bust so a fresh MJPEG connection opens
-    camToggle.textContent = "😴 Sleep the Cam";
-    camToggle.classList.add("on");
-    camBadge.textContent = "👀 watching";
-    camBadge.classList.add("on");
+    setState("watching");
   } else {
-    streamWrap.classList.remove("is-on");
     streamImg.removeAttribute("src");  // drop the MJPEG connection
-    camToggle.textContent = "🐾 Wake the Cam";
-    camToggle.classList.remove("on");
-    camBadge.textContent = "😴 napping";
-    camBadge.classList.remove("on");
+    setState("napping");
   }
 }
 
@@ -140,10 +134,10 @@ function setDispenseButtons(enabled) {
 
 btnDispense.addEventListener("click", async () => {
   setDispenseButtons(false);
-  dispenseStatus.textContent = "Dispensing...";
+  dispenseStatus.textContent = "Dispensing…";
   try {
     const res = await fetch("/dispense", { method: "POST" });
-    dispenseStatus.textContent = res.ok ? "Done!" : "Error";
+    dispenseStatus.textContent = res.ok ? "Treat on the way!" : "Error";
   } catch {
     dispenseStatus.textContent = "Network error";
   }
@@ -153,7 +147,7 @@ btnDispense.addEventListener("click", async () => {
 
 btnReverse.addEventListener("click", async () => {
   setDispenseButtons(false);
-  dispenseStatus.textContent = "Reversing...";
+  dispenseStatus.textContent = "Reversing…";
   try {
     const res = await fetch("/reverse", { method: "POST" });
     dispenseStatus.textContent = res.ok ? "Done!" : "Error";
@@ -164,28 +158,27 @@ btnReverse.addEventListener("click", async () => {
   setTimeout(() => { dispenseStatus.textContent = ""; }, 3000);
 });
 
-// --- Servo ---
+// --- Servo (Spin) ---
 const slider = document.getElementById("servo-slider");
 const angleLabel = document.getElementById("servo-angle-label");
 
-// Sync slider position from server on page load so reconnecting never causes a jump
+// Paint the readout (CSS ::after adds the degree sign) and the track fill.
+function paintSpin() {
+  angleLabel.textContent = slider.value;
+  slider.style.setProperty("--fill", (slider.value / 180 * 100) + "%");
+}
+
+// Sync slider position from the server on load so reconnecting never jumps.
 fetch("/servo")
   .then(r => r.json())
-  .then(data => {
-    slider.value = data.angle;
-    angleLabel.textContent = data.angle + "\u00b0";
-  })
-  .catch(() => {});
+  .then(data => { slider.value = data.angle; paintSpin(); })
+  .catch(() => paintSpin());
 
-// Update label live while dragging, but don't move servo yet
-slider.addEventListener("input", () => {
-  angleLabel.textContent = slider.value + "\u00b0";
-});
+// Update the readout live while dragging, but don't move the servo yet.
+slider.addEventListener("input", paintSpin);
 
-// Send to servo only on release (invert: slider right = servo right physically)
-slider.addEventListener("change", () => {
-  sendAngle(180 - slider.value);
-});
+// Send to servo only on release (invert: slider right = servo right physically).
+slider.addEventListener("change", () => sendAngle(180 - slider.value));
 
 async function sendAngle(angle) {
   await fetch("/rotate", {
@@ -195,7 +188,7 @@ async function sendAngle(angle) {
   });
 }
 
-// --- Push-to-Talk ---
+// --- Push-to-Talk (Mew) ---
 // Note: getUserMedia requires HTTPS (or localhost). Enable Tailscale HTTPS
 // certificates (see docs/pi-setup.md) — plain HTTP will show "Mic error".
 const pttBtn = document.getElementById("btn-ptt");
@@ -210,8 +203,10 @@ pttBtn.addEventListener("mousedown", startRecording);
 pttBtn.addEventListener("touchstart", (e) => { e.preventDefault(); startRecording(); });
 pttBtn.addEventListener("mouseup", stopAndSend);
 pttBtn.addEventListener("touchend", stopAndSend);
+pttBtn.addEventListener("mouseleave", stopAndSend);
 
 async function startRecording() {
+  if (audioCtx) return;  // already recording
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioCtx = new AudioContext();
@@ -223,8 +218,8 @@ async function startRecording() {
     };
     audioSource.connect(processor);
     processor.connect(audioCtx.destination);
-    pttBtn.classList.add("active");
-    pttStatus.textContent = "Recording...";
+    pttBtn.classList.add("talking");
+    pttStatus.textContent = "";
   } catch {
     pttStatus.textContent = "Mic error: HTTPS required";
     setTimeout(() => { pttStatus.textContent = ""; }, 4000);
@@ -236,8 +231,8 @@ function stopAndSend() {
   processor.disconnect();
   audioSource.disconnect();
   mediaStream.getTracks().forEach((t) => t.stop());
-  pttBtn.classList.remove("active");
-  pttStatus.textContent = "Sending...";
+  pttBtn.classList.remove("talking");
+  pttStatus.textContent = "Sending…";
 
   const sampleRate = audioCtx.sampleRate;
   audioCtx.close();
@@ -286,7 +281,7 @@ async function sendAudio(wavBuffer) {
 // --- Capture Still ---
 document.getElementById("btn-capture").addEventListener("click", async () => {
   const status = document.getElementById("capture-status");
-  status.textContent = "Capturing...";
+  status.textContent = "Capturing…";
   try {
     const res = await fetch("/capture", { method: "POST" });
     const data = await res.json();
@@ -301,5 +296,5 @@ document.getElementById("btn-capture").addEventListener("click", async () => {
   }
 });
 
-// --- Boot: claim control (or show the lock screen) ---
+// --- Boot: claim control (or show the lock overlay) ---
 claim(false);
