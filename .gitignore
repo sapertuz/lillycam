@@ -21,8 +21,9 @@ captures/
 *.png
 !docs/images/
 !docs/images/**
-# PWA app icons are generated assets we do want committed
+# PWA icons + UI images are generated assets we do want committed
 !lillycam/web/static/*.png
+!lillycam/web/static/*.jpg
 
 # Pytest
 .pytest_cache/

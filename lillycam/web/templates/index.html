@@ -2,84 +2,163 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
   <title>LillyCam</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=8">
-  {% if pwa_enabled %}
-  <link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
-  <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png') }}">
-  <meta name="theme-color" content="#ff8c42">
+  <meta name="theme-color" content="#121110">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="LillyCam">
+  <link rel="icon" type="image/png" href="{{ url_for('static', filename='icon-192.png') }}?v=2">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=11">
+  {% if pwa_enabled %}
+  <link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
+  <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png') }}?v=2">
   {% endif %}
 </head>
-<body>
-  <header>
-    <h1>🐾 LillyCam</h1>
-    <span id="cam-badge" class="badge">😴 napping</span>
-  </header>
+<body data-state="napping">
 
-  <div id="lock-screen" class="lock-screen">
-    <div class="lock-card">
-      <div class="lock-emoji">🔒</div>
-      <h2 id="lock-title">LillyCam is in use</h2>
-      <p id="lock-sub">by another device</p>
-      <button id="btn-take" class="btn btn-primary">Take Control</button>
-    </div>
-  </div>
+  <main class="app">
 
-  <main>
-    <section class="stream-card">
-      <div class="stream-wrap" id="stream-wrap">
-        <img id="stream" alt="Live camera feed">
-        <div class="stream-off" id="stream-off">
-          <div class="cat-ascii">( =^･ω･^= )</div>
-          <p>the cam is snoozing</p>
-        </div>
+    <!-- ===== Header ===== -->
+    <header>
+      <div class="brand">
+        <img class="mark" src="{{ url_for('static', filename='lilly-logo.png') }}" alt="Lilly">
+        <h1>Lilly<b>Cam</b></h1>
       </div>
-      <button id="btn-cam-toggle" class="btn btn-wake">🐾 Wake the Cam</button>
+      <span class="pill" role="status">
+        <span class="dot"></span>
+        <span class="txt-napping">napping</span>
+        <span class="txt-watching">watching</span>
+      </span>
+    </header>
+
+    <!-- ===== Viewport ===== -->
+    <section class="viewport" aria-label="Camera">
+      <div class="vp-off">
+        <img class="sleeper" src="{{ url_for('static', filename='lilly-sleeping.jpg') }}" alt="Lilly napping">
+        <div class="caption">the cam is <span class="zzz">napping</span></div>
+      </div>
+      <div class="vp-on">
+        <img id="stream" class="feed" alt="Live camera feed">
+        <span class="live-tag"><span class="dot"></span>LIVE</span>
+      </div>
     </section>
 
-    <section class="controls">
-      <div class="control-group">
-        <h2>🍬 Treats</h2>
-        <button id="btn-dispense" class="btn btn-primary">Dispense</button>
-        <button id="btn-reverse" class="btn">Unstuck</button>
+    <div class="wake">
+      <button id="btn-cam-toggle">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3v3M6.6 6.6 4.5 4.5M3 12h3M18 6.6l2.1-2.1M21 12h-3"></path><circle cx="12" cy="15" r="6"></circle>
+        </svg>
+        <span class="lbl-wake">Wake the Cam</span>
+        <span class="lbl-snooze">Snooze the Cam</span>
+      </button>
+    </div>
+
+    <div class="controls">
+
+      <!-- ===== Treats ===== -->
+      <section class="card">
+        <h2>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="5"></circle><path d="M17 12h4M3 12h4M12 3v4M12 17v4"></path>
+          </svg>
+          Treats
+        </h2>
+        <div class="stack">
+          <button id="btn-dispense" class="btn btn-primary">Dispense</button>
+          <button id="btn-reverse" class="btn btn-ghost">Unstuck</button>
+        </div>
         <span id="dispense-status" class="status"></span>
-      </div>
+      </section>
 
-      <div class="control-group">
-        <h2>🔄 Spin</h2>
-        <input id="servo-slider" type="range" min="0" max="180" value="90" step="1">
-        <span id="servo-angle-label" class="status">90&deg;</span>
-      </div>
-
-      <div class="control-group">
-        <h2>🎙️ Mew</h2>
-        <button id="btn-ptt" class="btn btn-ptt">Hold to Talk</button>
+      <!-- ===== Mew (push to talk) ===== -->
+      <section class="card">
+        <h2>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M6 11a6 6 0 0 0 12 0M12 17v4"></path>
+          </svg>
+          Mew
+        </h2>
+        <button id="btn-ptt" class="btn talk">
+          <span class="talk-idle">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M6 11a6 6 0 0 0 12 0M12 17v4"></path>
+            </svg>
+            Hold to Talk
+          </span>
+          <span class="talk-live">
+            <span class="bars"><i></i><i></i><i></i><i></i></span>
+            Listening&hellip;
+          </span>
+        </button>
+        <div class="talk-hint">Hold &mdash; Lilly hears you</div>
         <span id="ptt-status" class="status"></span>
-      </div>
+      </section>
 
-      <div class="control-group">
-        <h2>📷 Snapshot</h2>
-        <button id="btn-capture" class="btn">Capture Still</button>
+      <!-- ===== Spin ===== -->
+      <section class="card wide">
+        <h2>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path><path d="M21 3v5h-5"></path>
+          </svg>
+          Spin
+        </h2>
+        <div class="spin-read"><span class="val" id="servo-angle-label">90</span></div>
+        <div class="rangewrap">
+          <input type="range" id="servo-slider" min="0" max="180" step="1" value="90" aria-label="Spin angle in degrees">
+        </div>
+        <div class="range-ends"><span>0&deg;</span><span>180&deg;</span></div>
+      </section>
+
+      <!-- ===== Snapshot ===== -->
+      <section class="card{% if not push_enabled %} wide{% endif %}">
+        <h2>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 8h3l1.5-2.5h7L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z"></path><circle cx="12" cy="13" r="3.5"></circle>
+          </svg>
+          Snapshot
+        </h2>
+        <button id="btn-capture" class="btn btn-ghost">Capture Still</button>
         <div id="capture-status" class="status"></div>
-      </div>
+      </section>
 
       {% if push_enabled %}
-      <div class="control-group">
-        <h2>🔔 Alerts (test)</h2>
-        <button id="btn-push-enable" class="btn">Enable Notifications</button>
-        <button id="btn-push-test" class="btn">Send Test</button>
+      <!-- ===== Alerts ===== -->
+      <section class="card">
+        <h2>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M10.5 21a2 2 0 0 0 3 0"></path>
+          </svg>
+          Alerts
+        </h2>
+        <div class="stack">
+          <button id="btn-push-enable" class="btn btn-ghost" style="font-size:15px;">Enable Notifications</button>
+          <button id="btn-push-test" class="btn btn-ghost" style="font-size:15px;">Send Test</button>
+        </div>
         <span id="push-status" class="status"></span>
-      </div>
+      </section>
       {% endif %}
-    </section>
+
+    </div>
+
   </main>
 
-  <script src="{{ url_for('static', filename='app.js') }}?v=9"></script>
+  <!-- ===== Lock overlay ===== -->
+  <div class="lock" role="alertdialog" aria-modal="true" aria-labelledby="lock-title">
+    <img class="lock-cat" src="{{ url_for('static', filename='lilly-logo.png') }}" alt="Lilly">
+    <span class="lk-tag">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="4" y="10" width="16" height="10" rx="2"></rect><path d="M8 10V7a4 4 0 0 1 8 0v3"></path>
+      </svg>
+      Session locked
+    </span>
+    <div class="lk-title" id="lock-title">LillyCam is in use by another device</div>
+    <div class="lk-sub" id="lock-sub">Someone else is watching Lilly right now.</div>
+    <button id="btn-take" class="btn btn-primary">Take Control</button>
+  </div>
+
+  <script src="{{ url_for('static', filename='app.js') }}?v=10"></script>
   {% if push_enabled %}<script src="{{ url_for('static', filename='push.js') }}?v=1"></script>{% endif %}
 </body>
 </html>
