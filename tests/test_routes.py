@@ -7,12 +7,21 @@ from lillycam.app import create_app
 from lillycam.control import lock
 
 
+def _mock_camera():
+    """A camera mock with the shapes the routes actually unpack."""
+    camera = MagicMock()
+    camera.get_frame.return_value = (1, b"\xff\xd8\xff\xe0test")
+    camera.zoom = 1.0
+    camera.center = (0.5, 0.5)
+    camera.set_zoom.side_effect = lambda z, cx=None, cy=None: min(4.0, max(1.0, z))
+    return camera
+
+
 @pytest.fixture()
 def client():
     """Flask test client with mocked hardware that already holds control."""
     lock.reset()
-    camera = MagicMock()
-    camera.get_frame.return_value = b"\xff\xd8\xff\xe0test"
+    camera = _mock_camera()
     stepper = MagicMock()
     servo = MagicMock()
     servo.angle = 90.0
@@ -23,6 +32,33 @@ def client():
     with app.test_client() as c:
         c.post("/session/claim")  # this client becomes the controller
         yield c, stepper, servo, display
+
+
+@pytest.fixture()
+def vision_client():
+    """Test client on a build where cat recognition is running."""
+    lock.reset()
+    detector = MagicMock()
+    detector.state.return_value = {
+        "enabled": True,
+        "running": True,
+        "present": True,
+        "seen_ago": 0.4,
+        "detections": [{"label": "cat", "score": 0.91, "box": [0.2, 0.3, 0.3, 0.4]}],
+        "infer_ms": 180,
+        "can_track": True,
+        "tracking": False,
+        "error": None,
+    }
+    tracker = MagicMock()
+    tracker.enabled = False
+    tracker.set_enabled.side_effect = lambda on: bool(on)
+
+    app = create_app(camera=_mock_camera(), servo=MagicMock(), detector=detector, tracker=tracker)
+    app.config["TESTING"] = True
+    with app.test_client() as c:
+        c.post("/session/claim")
+        yield c, detector, tracker
 
 
 def test_index(client):
@@ -140,3 +176,88 @@ def test_release_frees_the_slot(client):
     c.post("/session/release")
     other = c.application.test_client()
     assert other.post("/session/claim").get_json()["granted"] is True
+
+
+# --- Zoom ---
+
+def test_zoom_state_reports_the_camera(client):
+    """GET /zoom returns the live factor, center and ceiling for the UI."""
+    c, *_ = client
+    d = c.get("/zoom").get_json()
+    assert d["zoom"] == 1.0
+    assert d["center"] == [0.5, 0.5]
+    assert d["max"] > 1.0
+
+
+def test_set_zoom_passes_factor_and_center_to_the_camera(client):
+    """POST /zoom forwards the requested crop to the sensor."""
+    c, *_ = client
+    cam = c.application.camera
+    res = c.post("/zoom", json={"zoom": 2.5, "cx": 0.3, "cy": 0.7})
+    assert res.status_code == 200
+    cam.set_zoom.assert_called_once_with(2.5, 0.3, 0.7)
+    assert res.get_json()["zoom"] == 2.5
+
+
+def test_set_zoom_without_a_center_leaves_it_alone(client):
+    """Omitting cx/cy means "same framing, different factor"."""
+    c, *_ = client
+    c.post("/zoom", json={"zoom": 2.0})
+    c.application.camera.set_zoom.assert_called_once_with(2.0, None, None)
+
+
+def test_set_zoom_rejects_non_numeric_input(client):
+    c, *_ = client
+    assert c.post("/zoom", json={"zoom": "closer please"}).status_code == 400
+
+
+def test_set_zoom_needs_control(client):
+    """A device without the control slot cannot re-frame the shot."""
+    c, *_ = client
+    other = c.application.test_client()
+    assert other.post("/zoom", json={"zoom": 2.0}).status_code == 423
+
+
+# --- Vision ---
+
+def test_vision_state_without_a_detector(client):
+    """A build with no detector answers 200 so the UI can poll one endpoint."""
+    c, *_ = client
+    assert c.get("/vision/state").get_json() == {
+        "enabled": False, "present": False, "detections": [],
+        "can_track": False, "tracking": False,
+    }
+
+
+def test_vision_state_reports_detections(vision_client):
+    """GET /vision/state passes the detector snapshot through to the overlay."""
+    c, detector, _ = vision_client
+    d = c.get("/vision/state").get_json()
+    assert d["enabled"] and d["present"]
+    assert d["detections"][0]["label"] == "cat"
+    detector.state.assert_called_once()
+
+
+def test_vision_track_toggles(vision_client):
+    """POST /vision/track with no body flips auto-tracking."""
+    c, _, tracker = vision_client
+    assert c.post("/vision/track", json={}).get_json() == {"tracking": True}
+    tracker.set_enabled.assert_called_once_with(True)
+
+
+def test_vision_track_sets_an_explicit_state(vision_client):
+    c, _, tracker = vision_client
+    assert c.post("/vision/track", json={"on": False}).get_json() == {"tracking": False}
+    tracker.set_enabled.assert_called_once_with(False)
+
+
+def test_vision_track_without_a_tracker_is_503(client):
+    """No servo or no detector means nothing to arm."""
+    c, *_ = client
+    assert c.post("/vision/track", json={"on": True}).status_code == 503
+
+
+def test_vision_track_needs_control(vision_client):
+    c, *_ = vision_client
+    other = c.application.test_client()
+    assert other.post("/vision/track", json={"on": True}).status_code == 423

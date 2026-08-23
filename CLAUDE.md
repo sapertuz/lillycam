@@ -97,6 +97,25 @@ Summary by subsystem:
 - **GPIO 18 conflict resolution**: servo uses GPIO 12 (PWM1) so GPIO 18 is free for I2S BCLK.
 - **Power via GPIO 5V pins**: bypasses Pi's onboard polyfuse, so external polyfuses are required
   on the perfboard power distribution.
+- **Digital zoom via ScalerCrop**: zoom crops the sensor readout (up to `ZOOM_MAX`, default 4x)
+  rather than scaling in the browser, so a zoomed frame keeps its full pixel budget on the
+  cropped area. `camera.crop_rect()` is a pure function (sensor rect + factor + center -> crop
+  rect) so it is unit-testable without hardware. The stream config asks for a wide raw sensor
+  mode (`STREAM_RAW_*`, per model) to leave room to crop, and falls back to picamera2's choice
+  if the sensor rejects it. The crop survives a stream stop/start and is applied to stills too.
+- **Frame sequencing on the MJPEG stream**: `_StreamOutput` numbers each frame and
+  `get_frame(last_seq)` returns `(seq, jpeg)`, so `/stream` never re-sends a frame the client
+  already has (which read as stutter). `stop_stream()` wakes every waiter so generators exit
+  promptly instead of hanging for the condition timeout.
+- **Cat recognition is opt-in and a passenger**: `lillycam/vision.py` runs a quantized SSD
+  MobileNet TFLite model on a separate small `lores` ISP stream (never on decoded JPEGs) in a
+  background thread at `VISION_FPS`. Off by default: on the single-core standard build the MJPEG
+  encoder needs the CPU. The model is not vendored (see `docs/vision.md`); the TFLite runtime is
+  resolved from ai-edge-litert, tflite-runtime, or tensorflow, whichever is present. A missing
+  model or runtime logs a warning and the service runs without vision.
+- **Servo auto-tracking**: `vision.ServoTracker` is proportional control with a deadband, a
+  per-correction degree cap, and a rate limit. It only moves while the camera is on AND the
+  control lock is held, so LillyCam never pans the base with nobody watching.
 - **Still capture**: uses stop-capture-restart pattern (stop stream → capture full-res 3280×2464 →
   restart stream). Saves timestamped JPEGs to ~/captures/.
 
@@ -127,6 +146,7 @@ lillycam/
 │   ├── hardware.md                # BOM, wiring diagram, GPIO pin map
 │   ├── assembly.md                # physical build instructions, photos
 │   ├── pi-setup.md                # OS image, WiFi, SSH, I2S overlays, ALSA config
+│   ├── vision.md                  # cat recognition: model download, tuning, tracking
 │   └── images/                    # wiring photos, diagrams, enclosure renders
 │
 ├── config/
@@ -146,7 +166,8 @@ lillycam/
 │   ├── test_oled.py               # display text on SSD1306
 │   ├── test_mic.py                # record 5s of audio from INMP441
 │   ├── test_speaker.py            # play a test tone through MAX98357A
-│   └── test_audio_loopback.py     # mic → speaker round-trip
+│   ├── test_audio_loopback.py     # mic → speaker round-trip
+│   └── test_vision.py             # run the cat detector against the live camera
 │
 ├── lillycam/                      # main application package
 │   ├── __init__.py                # version string
@@ -156,6 +177,7 @@ lillycam/
 │   ├── stepper.py                 # stepper motor control (dispense treats)
 │   ├── servo.py                   # servo control (base rotation)
 │   ├── audio.py                   # mic recording + speaker playback (half-duplex)
+│   ├── vision.py                  # cat recognition (TFLite) + servo auto-tracking
 │   ├── display.py                 # SSD1306 OLED status display
 │   ├── pins.py                    # GPIO pin assignments (single source of truth)
 │   └── config.py                  # loads .env / defaults
@@ -172,6 +194,8 @@ lillycam/
     ├── conftest.py                # pytest fixtures, GPIO mocking
     ├── test_config.py
     ├── test_stepper_logic.py      # step sequencing logic, not hardware
+    ├── test_camera_zoom.py        # ScalerCrop maths, no camera
+    ├── test_vision.py             # detection filtering, presence, tracking maths
     └── test_routes.py             # Flask test client
 ```
 

@@ -45,8 +45,20 @@ if LILLYCAM_MODEL not in ("standard", "pro"):
 IS_PRO: bool = LILLYCAM_MODEL == "pro"
 
 _MODEL_DEFAULTS: dict[str, dict[str, object]] = {
-    "standard": {"STREAM_WIDTH": 640, "STREAM_HEIGHT": 480, "STREAM_FPS": 15, "OLED_FPS": 6},
-    "pro": {"STREAM_WIDTH": 1280, "STREAM_HEIGHT": 720, "STREAM_FPS": 30, "OLED_FPS": 12},
+    "standard": {
+        "STREAM_WIDTH": 640, "STREAM_HEIGHT": 480, "STREAM_FPS": 15, "OLED_FPS": 6,
+        "STREAM_QUALITY": 70,
+        # IMX219 binned mode: the widest sensor mode, so digital zoom has room to crop.
+        "STREAM_RAW_WIDTH": 1640, "STREAM_RAW_HEIGHT": 1232,
+        "VISION_FPS": 1.0,
+    },
+    "pro": {
+        "STREAM_WIDTH": 1280, "STREAM_HEIGHT": 720, "STREAM_FPS": 30, "OLED_FPS": 12,
+        "STREAM_QUALITY": 80,
+        # IMX708 binned mode (Camera Module 3).
+        "STREAM_RAW_WIDTH": 2304, "STREAM_RAW_HEIGHT": 1296,
+        "VISION_FPS": 3.0,
+    },
 }
 
 
@@ -66,9 +78,19 @@ CAMERA_SOUND: bool = _bool("CAMERA_SOUND", True)  # play a chirp when the camera
 STREAM_WIDTH: int = _int("STREAM_WIDTH", _model_default("STREAM_WIDTH", 640))
 STREAM_HEIGHT: int = _int("STREAM_HEIGHT", _model_default("STREAM_HEIGHT", 480))
 STREAM_FPS: int = _int("STREAM_FPS", _model_default("STREAM_FPS", 15))
+STREAM_QUALITY: int = _int("STREAM_QUALITY", _model_default("STREAM_QUALITY", 70))  # MJPEG quality 1-95
+# Sensor mode requested for the stream. A wide raw mode keeps the full field of
+# view available to ScalerCrop, which is what digital zoom crops into.
+STREAM_RAW_WIDTH: int = _int("STREAM_RAW_WIDTH", _model_default("STREAM_RAW_WIDTH", 1640))
+STREAM_RAW_HEIGHT: int = _int("STREAM_RAW_HEIGHT", _model_default("STREAM_RAW_HEIGHT", 1232))
 STILL_WIDTH: int = _int("STILL_WIDTH", 3280)
 STILL_HEIGHT: int = _int("STILL_HEIGHT", 2464)
 CAPTURE_DIR: Path = Path(_str("CAPTURE_DIR", str(Path.home() / "captures")))
+
+# --- Zoom ---
+# Digital zoom crops the sensor readout (ScalerCrop) rather than scaling in the
+# browser, so the streamed frame keeps its full pixel budget on the cropped area.
+ZOOM_MAX: float = _float("ZOOM_MAX", 4.0)
 
 # --- Stepper ---
 STEPPER_STEPS_PER_DISPENSE: int = _int("STEPPER_STEPS_PER_DISPENSE", 700)  # 28BYJ-48: 2048 full-steps/rev
@@ -106,6 +128,41 @@ OLED_WIDTH: int = _int("OLED_WIDTH", 128)
 OLED_HEIGHT: int = _int("OLED_HEIGHT", 32)
 OLED_ANIMATE: bool = _bool("OLED_ANIMATE", True)  # animated cat face (set false for static text only)
 OLED_FPS: int = _int("OLED_FPS", _model_default("OLED_FPS", 6))  # per-model (standard 6, pro 12)
+
+# --- Vision (cat recognition, opt-in) ---
+# A quantized SSD MobileNet TFLite model runs on a small lores frame in a
+# background thread. It is off by default: on the single-core standard build it
+# eats the CPU budget the MJPEG encoder needs. Recommended on the pro build.
+# The model is not vendored in this repo; see docs/vision.md for the download.
+VISION_ENABLED: bool = _bool("VISION_ENABLED", False)
+VISION_MODEL: Path = Path(
+    _str("VISION_MODEL", str(Path.home() / ".lillycam" / "models" / "detect.tflite"))
+)
+# Labels file matching the model. Empty falls back to the built-in COCO-90 list
+# that the standard TFLite/Coral detection models are trained against.
+VISION_LABELS: str = _str("VISION_LABELS", "")
+VISION_FPS: float = _float("VISION_FPS", _model_default("VISION_FPS", 1.0))  # inferences per second
+VISION_THRESHOLD: float = _float("VISION_THRESHOLD", 0.45)  # min detection score
+VISION_CLASSES: str = _str("VISION_CLASSES", "cat")  # comma-separated label names to look for
+VISION_LORES_WIDTH: int = _int("VISION_LORES_WIDTH", 320)  # detector input stream (must be <= stream size)
+VISION_LORES_HEIGHT: int = _int("VISION_LORES_HEIGHT", 240)
+# Presence hysteresis: how long a detection keeps counting as "present" after
+# the last hit, so a cat that turns her head does not flap the state.
+VISION_PRESENCE_HOLD: float = _float("VISION_PRESENCE_HOLD", 6.0)
+# Push a notification when she first appears (needs PUSH_ENABLED). Rate-limited
+# so one long visit is one alert.
+VISION_NOTIFY: bool = _bool("VISION_NOTIFY", False)
+VISION_NOTIFY_COOLDOWN: float = _float("VISION_NOTIFY_COOLDOWN", 300.0)
+
+# --- Servo auto-tracking (needs VISION_ENABLED) ---
+# Pans the base to keep the detected cat centered while you are watching.
+# Runs only while the camera is on and a device holds control.
+VISION_TRACK: bool = _bool("VISION_TRACK", False)
+VISION_TRACK_DEADBAND: float = _float("VISION_TRACK_DEADBAND", 0.12)  # ignore offsets inside this fraction of frame width
+VISION_TRACK_GAIN: float = _float("VISION_TRACK_GAIN", 40.0)  # degrees per full-frame offset
+VISION_TRACK_STEP_MAX: float = _float("VISION_TRACK_STEP_MAX", 8.0)  # max degrees per correction
+VISION_TRACK_INTERVAL: float = _float("VISION_TRACK_INTERVAL", 1.0)  # min seconds between corrections
+VISION_TRACK_INVERT: bool = _bool("VISION_TRACK_INVERT", False)  # flip if the base pans away from her
 
 # --- PWA / Web Push (experimental) ---
 # The web UI ships as an installable PWA (manifest + service worker + icons).

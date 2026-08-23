@@ -10,7 +10,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="LillyCam">
   <link rel="icon" type="image/png" href="{{ url_for('static', filename='icon-192.png') }}?v=2">
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=11">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=12">
   {% if pwa_enabled %}
   <link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
   <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png') }}?v=2">
@@ -41,7 +41,20 @@
       </div>
       <div class="vp-on">
         <img id="stream" class="feed" alt="Live camera feed">
+        <!-- Detection boxes are drawn here, positioned over the feed in JS. -->
+        <div id="det-layer" class="det-layer" aria-hidden="true"></div>
         <span class="live-tag"><span class="dot"></span>LIVE</span>
+        <span id="spot-tag" class="spot-tag" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 9V4l3.5 3M20 9V4l-3.5 3M4 9c0 5 3.6 11 8 11s8-6 8-11"></path><path d="M9.5 12h.01M14.5 12h.01"></path>
+          </svg>
+          Lilly
+        </span>
+        <div class="zoomctl">
+          <button id="zoom-out" class="zbtn" aria-label="Zoom out" disabled>&minus;</button>
+          <span class="zval" id="zoom-val">1.0&times;</span>
+          <button id="zoom-in" class="zbtn" aria-label="Zoom in">+</button>
+        </div>
       </div>
     </section>
 
@@ -109,6 +122,11 @@
           <input type="range" id="servo-slider" min="0" max="180" step="1" value="90" aria-label="Spin angle in degrees">
         </div>
         <div class="range-ends"><span>0&deg;</span><span>180&deg;</span></div>
+        <!-- Shown only when the detector is actually running (see app.js). -->
+        <div class="toggle-row" id="track-row" hidden>
+          <span class="toggle-lbl">Follow Lilly<em>pan to keep her centered</em></span>
+          <button id="btn-track" class="switch" role="switch" aria-checked="false" aria-label="Auto-track Lilly"><i></i></button>
+        </div>
       </section>
 
       <!-- ===== Snapshot ===== -->
@@ -158,7 +176,7 @@
     <button id="btn-take" class="btn btn-primary">Take Control</button>
   </div>
 
-  <script src="{{ url_for('static', filename='app.js') }}?v=10"></script>
+  <script src="{{ url_for('static', filename='app.js') }}?v=11"></script>
   {% if push_enabled %}<script src="{{ url_for('static', filename='push.js') }}?v=1"></script>{% endif %}
 </body>
 </html>

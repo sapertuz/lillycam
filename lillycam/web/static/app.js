@@ -55,7 +55,9 @@ function showLocked(title, sub) {
   lockTitle.textContent = title;
   lockSub.textContent = sub;
   stopHeartbeat();
-  streamImg.removeAttribute("src");  // drop any stream connection
+  detachStream();       // drop any stream connection
+  stopVisionPolling();
+  clearDetections();
   startStatusPolling();
 }
 
@@ -91,16 +93,69 @@ window.addEventListener("pagehide", () => {
 // --- Camera wake / snooze ---
 const camToggle = document.getElementById("btn-cam-toggle");
 let camOn = false;
+let lastFrameAt = 0;
+let reconnectTimer = null;
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+function attachStream() {
+  lastFrameAt = 0;
+  streamImg.src = "/stream?ts=" + Date.now();  // cache-bust so a fresh MJPEG connection opens
+}
+
+function detachStream() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  streamImg.removeAttribute("src");  // drop the MJPEG connection
+}
 
 function renderCam() {
   if (camOn) {
-    streamImg.src = "/stream?ts=" + Date.now();  // cache-bust so a fresh MJPEG connection opens
+    attachStream();
     setState("watching");
+    syncZoom();
+    startVisionPolling();
   } else {
-    streamImg.removeAttribute("src");  // drop the MJPEG connection
+    detachStream();
     setState("napping");
+    stopVisionPolling();
+    clearDetections();
   }
 }
+
+// --- Keeping the feed alive ---
+// An MJPEG <img> has no "it stalled" event, and mobile browsers suspend the
+// connection when the tab goes away without ever resuming it. Three guards:
+// reconnect on error, re-open on return, and a watchdog for a silent stall.
+
+// Browsers fire "load" once per part of a multipart stream, so it doubles as a
+// frame heartbeat. Not all of them do, hence the lastFrameAt guard below.
+streamImg.addEventListener("load", () => { lastFrameAt = Date.now(); });
+streamImg.addEventListener("error", scheduleReconnect);
+
+function scheduleReconnect() {
+  if (!camOn || !haveControl || reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (camOn && haveControl && !document.hidden) attachStream();
+  }, 1500);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!camOn || !haveControl) return;
+  if (document.hidden) detachStream();   // stop making the Pi encode for nobody
+  else attachStream();
+});
+
+// Coming back from the bfcache leaves a dead connection behind.
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted && camOn && haveControl) attachStream();
+});
+
+setInterval(() => {
+  if (!camOn || !haveControl || document.hidden || !lastFrameAt) return;
+  if (Date.now() - lastFrameAt > 8000) attachStream();
+}, 4000);
 
 // Sync camera state from the server once we hold control.
 function initController() {
@@ -296,5 +351,217 @@ document.getElementById("btn-capture").addEventListener("click", async () => {
   }
 });
 
+// --- Zoom ---
+// Zoom happens on the sensor (ScalerCrop), not in the browser, so a zoomed
+// frame is still a full-resolution frame. The UI only sends a factor and a
+// center point and paints whatever the camera reports back.
+const zoomInBtn = document.getElementById("zoom-in");
+const zoomOutBtn = document.getElementById("zoom-out");
+const zoomVal = document.getElementById("zoom-val");
+const zoomState = { zoom: 1, max: 4, cx: 0.5, cy: 0.5 };
+let zoomInFlight = false;
+let zoomDirty = false;
+
+function paintZoom() {
+  zoomVal.textContent = zoomState.zoom.toFixed(1) + "\u00d7";
+  zoomOutBtn.disabled = zoomState.zoom <= 1.001;
+  zoomInBtn.disabled = zoomState.zoom >= zoomState.max - 0.001;
+  body.classList.toggle("zoomed", zoomState.zoom > 1.001);
+}
+
+function applyZoomResponse(d) {
+  if (typeof d.zoom === "number") zoomState.zoom = d.zoom;
+  if (typeof d.max === "number") zoomState.max = d.max;
+  if (Array.isArray(d.center)) { zoomState.cx = d.center[0]; zoomState.cy = d.center[1]; }
+  paintZoom();
+}
+
+async function syncZoom() {
+  try { applyZoomResponse(await (await fetch("/zoom")).json()); } catch { paintZoom(); }
+}
+
+// Pinching and dragging fire far faster than the Pi can answer, so keep one
+// request in flight and re-send once with the latest values.
+function sendZoom(zoom, cx, cy) {
+  zoomState.zoom = clamp(zoom, 1, zoomState.max);
+  if (cx !== undefined) zoomState.cx = clamp(cx, 0, 1);
+  if (cy !== undefined) zoomState.cy = clamp(cy, 0, 1);
+  paintZoom();
+  flushZoom();
+}
+
+async function flushZoom() {
+  if (zoomInFlight) { zoomDirty = true; return; }
+  zoomInFlight = true;
+  const sent = { zoom: zoomState.zoom, cx: zoomState.cx, cy: zoomState.cy };
+  try {
+    const res = await fetch("/zoom", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(sent),
+    });
+    if (res.ok && !zoomDirty) applyZoomResponse(await res.json());
+  } catch { /* the next gesture retries */ }
+  zoomInFlight = false;
+  if (zoomDirty) { zoomDirty = false; flushZoom(); }
+}
+
+zoomInBtn.addEventListener("click", () => sendZoom(zoomState.zoom + 0.5));
+zoomOutBtn.addEventListener("click", () => {
+  const z = zoomState.zoom - 0.5;
+  if (z <= 1.001) sendZoom(1, 0.5, 0.5);  // back to the full view, re-centered
+  else sendZoom(z);
+});
+
+// The feed is object-fit:cover, so some of it is cropped away. Map element
+// pixels to frame coordinates the same way the browser lays the image out.
+function feedRect() {
+  const cw = streamImg.clientWidth, ch = streamImg.clientHeight;
+  const nw = streamImg.naturalWidth || 4, nh = streamImg.naturalHeight || 3;
+  const scale = Math.max(cw / nw, ch / nh);
+  const w = nw * scale, h = nh * scale;
+  return { left: (cw - w) / 2, top: (ch - h) / 2, w, h };
+}
+
+function pointToFrame(clientX, clientY) {
+  const box = streamImg.getBoundingClientRect();
+  const r = feedRect();
+  return {
+    fx: clamp((clientX - box.left - r.left) / r.w, 0, 1),
+    fy: clamp((clientY - box.top - r.top) / r.h, 0, 1),
+  };
+}
+
+// A point in the visible frame is a point inside the current crop; convert it
+// to a position on the whole sensor before sending it as the new center.
+function frameToSensor(fx, fy) {
+  return {
+    cx: clamp(zoomState.cx + (fx - 0.5) / zoomState.zoom, 0, 1),
+    cy: clamp(zoomState.cy + (fy - 0.5) / zoomState.zoom, 0, 1),
+  };
+}
+
+// Double-tap zooms in on what you tapped; at max zoom it drops back to 1x.
+streamImg.addEventListener("dblclick", (e) => {
+  e.preventDefault();
+  if (zoomState.zoom >= zoomState.max - 0.001) { sendZoom(1, 0.5, 0.5); return; }
+  const { fx, fy } = pointToFrame(e.clientX, e.clientY);
+  const s = frameToSensor(fx, fy);
+  sendZoom(zoomState.zoom + 1, s.cx, s.cy);
+});
+
+// Pinch to zoom, one-finger drag to pan once zoomed in.
+let pinch = null;
+let pan = null;
+const touchDist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+
+streamImg.addEventListener("touchstart", (e) => {
+  if (e.touches.length === 2) {
+    pinch = { dist: touchDist(e.touches), zoom: zoomState.zoom };
+    pan = null;
+    e.preventDefault();
+  } else if (e.touches.length === 1 && zoomState.zoom > 1.001) {
+    pan = { x: e.touches[0].clientX, y: e.touches[0].clientY, cx: zoomState.cx, cy: zoomState.cy };
+  }
+}, { passive: false });
+
+streamImg.addEventListener("touchmove", (e) => {
+  if (pinch && e.touches.length === 2) {
+    e.preventDefault();
+    sendZoom(pinch.zoom * (touchDist(e.touches) / pinch.dist));
+  } else if (pan && e.touches.length === 1) {
+    e.preventDefault();
+    const r = feedRect();
+    // Drag right to look further left: the crop travels against the finger.
+    const dx = (e.touches[0].clientX - pan.x) / r.w / zoomState.zoom;
+    const dy = (e.touches[0].clientY - pan.y) / r.h / zoomState.zoom;
+    sendZoom(zoomState.zoom, pan.cx - dx, pan.cy - dy);
+  }
+}, { passive: false });
+
+const endGesture = () => { pinch = null; pan = null; };
+streamImg.addEventListener("touchend", endGesture);
+streamImg.addEventListener("touchcancel", endGesture);
+
+// --- Cat recognition overlay ---
+// Polls the detector for boxes and draws them over the feed. Everything here
+// no-ops when vision is off on the Pi, so the same UI serves both builds.
+const detLayer = document.getElementById("det-layer");
+const spotTag = document.getElementById("spot-tag");
+const trackRow = document.getElementById("track-row");
+const btnTrack = document.getElementById("btn-track");
+let visionTimer = null;
+let detections = [];
+
+function startVisionPolling() {
+  if (visionTimer) return;
+  visionTimer = setInterval(pollVision, 1000);
+  pollVision();
+}
+function stopVisionPolling() { clearInterval(visionTimer); visionTimer = null; }
+
+function clearDetections() {
+  detections = [];
+  spotTag.hidden = true;
+  detLayer.replaceChildren();
+}
+
+async function pollVision() {
+  if (!camOn || !haveControl) return;
+  try {
+    const d = await (await fetch("/vision/state")).json();
+    if (!d.enabled) {          // this Pi has no detector: stop asking
+      trackRow.hidden = true;
+      clearDetections();
+      stopVisionPolling();
+      return;
+    }
+    trackRow.hidden = !d.can_track;   // no servo means nothing to follow her with
+    btnTrack.setAttribute("aria-checked", d.tracking ? "true" : "false");
+    detections = d.detections || [];
+    spotTag.hidden = !d.present;
+    drawDetections();
+  } catch { /* transient; the next poll catches up */ }
+}
+
+function drawDetections() {
+  if (!detections.length) { detLayer.replaceChildren(); return; }
+  const r = feedRect();
+  const frag = document.createDocumentFragment();
+  for (const d of detections) {
+    const [x, y, w, h] = d.box;
+    const el = document.createElement("div");
+    el.className = "det-box";
+    el.style.left = (r.left + x * r.w) + "px";
+    el.style.top = (r.top + y * r.h) + "px";
+    el.style.width = (w * r.w) + "px";
+    el.style.height = (h * r.h) + "px";
+    const tag = document.createElement("span");
+    tag.textContent = d.label + " " + Math.round(d.score * 100) + "%";
+    el.appendChild(tag);
+    frag.appendChild(el);
+  }
+  detLayer.replaceChildren(frag);
+}
+
+window.addEventListener("resize", drawDetections);
+
+btnTrack.addEventListener("click", async () => {
+  const want = btnTrack.getAttribute("aria-checked") !== "true";
+  btnTrack.setAttribute("aria-checked", want ? "true" : "false");  // optimistic
+  try {
+    const res = await fetch("/vision/track", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ on: want }),
+    });
+    if (res.ok) {
+      const d = await res.json();
+      btnTrack.setAttribute("aria-checked", d.tracking ? "true" : "false");
+    }
+  } catch { /* the next poll re-syncs the switch */ }
+});
+
 // --- Boot: claim control (or show the lock overlay) ---
+paintZoom();
 claim(false);

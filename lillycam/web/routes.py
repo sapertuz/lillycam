@@ -153,18 +153,27 @@ def stream():
         return "Camera is off", 503
 
     def generate():
+        # Track the frame sequence so a slow sensor never makes us re-send a
+        # frame the client already has (which shows up as a stuttering feed).
+        seq = 0
         while cam.is_streaming:
-            frame = cam.get_frame()
+            seq, frame = cam.get_frame(seq)
             if frame:
                 yield (
                     b"--frame\r\n"
                     b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
                 )
 
-    return Response(
+    resp = Response(
         generate(),
         mimetype="multipart/x-mixed-replace; boundary=frame",
     )
+    # Proxies and the iOS PWA cache layer both like to buffer multipart bodies,
+    # which shows up as seconds of latency on the live view.
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    resp.headers["X-Accel-Buffering"] = "no"
+    resp.headers["Age"] = "0"
+    return resp
 
 
 @bp.route("/capture", methods=["POST"])
@@ -184,6 +193,81 @@ def serve_capture(filename):
     """Download a previously captured still image."""
     from lillycam import config
     return send_from_directory(config.CAPTURE_DIR, filename)
+
+
+# --- Zoom ---
+
+@bp.route("/zoom")
+def zoom_state():
+    """Return the current digital zoom so the UI can sync on load."""
+    cam = current_app.camera
+    if cam is None:
+        return jsonify(zoom=1.0, center=[0.5, 0.5], max=config_max_zoom())
+    cx, cy = cam.center
+    return jsonify(zoom=cam.zoom, center=[cx, cy], max=config_max_zoom())
+
+
+@bp.route("/zoom", methods=["POST"])
+def set_zoom():
+    """Set the digital zoom factor, and optionally where it is centered.
+
+    JSON body: {"zoom": <float>, "cx": <0-1>, "cy": <0-1>}
+    cx/cy are optional and are ignored at 1x, where there is nothing to pan.
+    """
+    if not _has_control():
+        return _locked_response()
+    cam = current_app.camera
+    if cam is None:
+        return jsonify(error="Camera not available"), 503
+    data = request.get_json(silent=True) or {}
+    try:
+        zoom = float(data.get("zoom", cam.zoom))
+        cx = float(data["cx"]) if "cx" in data else None
+        cy = float(data["cy"]) if "cy" in data else None
+    except (TypeError, ValueError):
+        return jsonify(error="zoom, cx and cy must be numbers"), 400
+    applied = cam.set_zoom(zoom, cx, cy)
+    ccx, ccy = cam.center
+    return jsonify(zoom=applied, center=[ccx, ccy], max=config_max_zoom())
+
+
+def config_max_zoom() -> float:
+    """Upper zoom limit, so the UI slider matches what the camera will accept."""
+    from lillycam import config
+    return config.ZOOM_MAX
+
+
+# --- Vision (cat recognition) ---
+
+@bp.route("/vision/state")
+def vision_state():
+    """Latest detection state for the live-view overlay.
+
+    Always 200, with `enabled: false` when vision is off, so the UI can poll
+    one endpoint without special-casing a disabled build.
+    """
+    detector = current_app.detector
+    if detector is None:
+        return jsonify(
+            enabled=False, present=False, detections=[], can_track=False, tracking=False
+        )
+    return jsonify(detector.state())
+
+
+@bp.route("/vision/track", methods=["POST"])
+def vision_track():
+    """Arm or disarm servo auto-tracking.
+
+    JSON body: {"on": <bool>}. Omit "on" to toggle.
+    """
+    if not _has_control():
+        return _locked_response()
+    tracker = current_app.tracker
+    if tracker is None:
+        return jsonify(error="Auto-tracking not available"), 503
+    data = request.get_json(silent=True) or {}
+    want = (not tracker.enabled) if "on" not in data else bool(data["on"])
+    return jsonify(tracking=tracker.set_enabled(want))
 
 
 # --- Dispenser ---

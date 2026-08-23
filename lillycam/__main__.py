@@ -18,8 +18,29 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 
+def _notify_arrival(det) -> None:
+    """Push a "Lilly is here" alert when the detector first spots her.
+
+    Rate limiting lives in the detector (VISION_NOTIFY_COOLDOWN); this only has
+    to decide whether alerts are wanted and reachable.
+    """
+    if not (config.VISION_NOTIFY and config.PUSH_ENABLED):
+        return
+    from lillycam.web.push import send_to_all
+
+    send_to_all(
+        {
+            "title": "Lilly is here",
+            "body": f"Spotted at the dispenser ({int(det.score * 100)}% sure). Tap to watch.",
+            "tag": "lillycam-presence",
+            "url": "/",
+        }
+    )
+
+
 def main() -> None:
     camera = stepper = servo = display = None
+    detector = tracker = None
 
     try:
         log.info("LillyCam starting up...")
@@ -59,7 +80,31 @@ def main() -> None:
             log.warning("Servo not available: %s", exc)
             servo = None
 
-        app = create_app(camera=camera, stepper=stepper, servo=servo, display=display)
+        # Cat recognition is opt-in and entirely optional: no model, no TFLite
+        # runtime, or no camera just means the web UI shows no overlay.
+        if config.VISION_ENABLED:
+            from lillycam.vision import Detector, ServoTracker
+
+            if camera is None:
+                log.warning("VISION_ENABLED but no camera; skipping cat recognition")
+            else:
+                tracker = ServoTracker(servo) if servo is not None else None
+                try:
+                    detector = Detector(camera, on_arrival=_notify_arrival, tracker=tracker)
+                    detector.start()
+                except Exception as exc:
+                    log.warning("Cat recognition not available: %s", exc)
+                    detector = None
+                    tracker = None
+
+        app = create_app(
+            camera=camera,
+            stepper=stepper,
+            servo=servo,
+            display=display,
+            detector=detector,
+            tracker=tracker,
+        )
 
         # Power-saver: when the last controller leaves, turn the camera off so
         # it never streams with nobody watching (single-core Pi, privacy too).
@@ -99,7 +144,7 @@ def main() -> None:
     finally:
         if display:
             display.show_message("Shutting down...")
-        for hw in (camera, stepper, servo, display):
+        for hw in (detector, camera, stepper, servo, display):
             if hw is not None:
                 try:
                     hw.close()

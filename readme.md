@@ -18,7 +18,9 @@ surround. The mic has a paw print. The corner pieces are fish.
 
 ## Features
 
-- **Live video** — 640x480 @ 15fps MJPEG stream via Flask, up to 1280x720 @ 30fps on Pro (off by default at boot; wake it from the web UI)
+- **Live video** — 640x480 @ 15fps MJPEG stream via Flask, up to 1280x720 @ 30fps on Pro (off by default at boot; wake it from the web UI). The feed reconnects itself after a stall and drops the connection while the tab is in the background
+- **Digital zoom** — up to 4x, cropped on the sensor so the zoomed frame keeps full resolution. Pinch, double-tap, drag to pan, or use the +/- control on the live view
+- **Cat recognition** — optional TFLite detector that boxes Lilly on the live view, alerts you when she shows up, and can pan the base to follow her ([docs/vision.md](docs/vision.md))
 - **Treat dispensing** — 28BYJ-48 5V stepper motor with a cylindrical funnel insert
 - **Base rotation** — SG90 servo for panning the whole unit
 - **Two-way audio** — INMP441 I2S mic + MAX98357A amp (half-duplex, push-to-talk)
@@ -132,6 +134,9 @@ python examples/test_speaker.py
 
 # 8. Audio loopback (records then plays back)
 python examples/test_audio_loopback.py
+
+# 9. Cat recognition (only if you set VISION_ENABLED, see docs/vision.md)
+python examples/test_vision.py --seconds 30
 ```
 
 ### Run the full application
@@ -182,7 +187,7 @@ lillycam/
 ├── pyproject.toml
 ├── requirements.txt
 ├── .env.example           (pin overrides, stream settings)
-├── docs/                  (hardware BOM, assembly guide, Pi setup)
+├── docs/                  (hardware BOM, assembly guide, Pi setup, cat recognition)
 ├── config/                (ALSA, boot overlays, systemd unit)
 ├── 3d-models/             (CAD: editable STEP + print-ready STL)
 │   ├── step/              (editable source, opens in any CAD tool)
@@ -194,6 +199,7 @@ lillycam/
 │   ├── stepper.py         (treat dispensing)
 │   ├── servo.py           (base rotation)
 │   ├── audio.py           (half-duplex mic + speaker)
+│   ├── vision.py          (cat recognition + servo auto-tracking)
 │   ├── display.py         (OLED status)
 │   ├── app.py             (Flask factory)
 │   └── web/               (routes, templates, static)

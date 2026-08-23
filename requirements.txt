@@ -26,6 +26,13 @@ python-dotenv>=1.0
 rpi-lgpio
 rpi-hardware-pwm>=0.2
 
+# Cat recognition (optional; only needed when VISION_ENABLED=true)
+# A TFLite runtime. ai-edge-litert is the current one; tflite-runtime and a full
+# tensorflow install also work (lillycam/vision.py takes whichever it finds).
+# The model itself is not vendored here, see docs/vision.md.
+#   pip install ai-edge-litert
+# ai-edge-litert>=1.0
+
 # PWA Web Push (optional; only needed when PUSH_ENABLED=true)
 # Pulls in py-vapid + cryptography + http-ece. Install on the Pi with:
 #   pip install pywebpush

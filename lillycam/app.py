@@ -12,7 +12,8 @@ from flask import Flask
 log = logging.getLogger(__name__)
 
 
-def create_app(camera=None, stepper=None, servo=None, display=None) -> Flask:
+def create_app(camera=None, stepper=None, servo=None, display=None,
+               detector=None, tracker=None) -> Flask:
     """Create the Flask application.
 
     Args:
@@ -20,6 +21,8 @@ def create_app(camera=None, stepper=None, servo=None, display=None) -> Flask:
         stepper: Stepper instance (or None to disable dispense routes).
         servo: Servo instance (or None to disable rotation routes).
         display: Display instance (or None to skip OLED updates).
+        detector: vision.Detector instance (or None when vision is off).
+        tracker: vision.ServoTracker instance (or None when tracking is off).
 
     Returns:
         Configured Flask application.
@@ -34,6 +37,8 @@ def create_app(camera=None, stepper=None, servo=None, display=None) -> Flask:
     app.stepper = stepper
     app.servo = servo
     app.display = display
+    app.detector = detector
+    app.tracker = tracker
 
     from lillycam.web.routes import bp
     app.register_blueprint(bp)

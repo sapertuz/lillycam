@@ -1,8 +1,12 @@
 """picamera2 wrapper for LillyCam.
 
-Provides MJPEG streaming and full-resolution still capture.
-Stream resolution: 640x480 @ 15fps (configurable via config.py).
+Provides MJPEG streaming, sensor-side digital zoom, and full-resolution still
+capture. Stream resolution and quality come from config.py (per model profile).
 Still resolution: 3280x2464 (Pi Camera v2 full sensor).
+
+Digital zoom crops the sensor readout with the `ScalerCrop` control instead of
+scaling in the browser, so a zoomed frame still spends its whole pixel budget on
+the cropped area. The crop survives a stop/start of the stream.
 
 Still capture uses a stop-capture-restart pattern because picamera2
 does not support simultaneous stream + full-res still on the Zero W.
@@ -19,23 +23,66 @@ from lillycam import config
 
 log = logging.getLogger(__name__)
 
+Rect = tuple[int, int, int, int]  # (x, y, width, height) in sensor pixels
+
+
+def crop_rect(full: Rect, zoom: float, cx: float, cy: float) -> Rect:
+    """Compute a `ScalerCrop` rectangle for a zoom factor and a frame center.
+
+    Args:
+        full: the sensor's full crop rectangle (`ScalerCropMaximum`).
+        zoom: 1.0 is the whole sensor, 2.0 is half the width and height, etc.
+        cx: horizontal center of the crop, 0.0-1.0 across the full rectangle.
+        cy: vertical center of the crop, 0.0-1.0 down the full rectangle.
+
+    The result is always inside `full`, so panning at the edge clamps instead of
+    reading off the sensor.
+    """
+    fx, fy, fw, fh = full
+    zoom = max(1.0, min(float(config.ZOOM_MAX), float(zoom)))
+    w = max(1, int(fw / zoom))
+    h = max(1, int(fh / zoom))
+    x = int(fx + cx * fw - w / 2)
+    y = int(fy + cy * fh - h / 2)
+    x = max(fx, min(fx + fw - w, x))
+    y = max(fy, min(fy + fh - h, y))
+    return (x, y, w, h)
+
 
 class Camera:
-    """Manages the Pi Camera v2 for streaming and still capture."""
+    """Manages the Pi Camera for streaming, zoom, and still capture."""
 
     def __init__(self) -> None:
         self._cam = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._streaming = False
         self._output = None
+        self._encoder = None
+        self._full_crop: Rect | None = None
+        self._lores_size: tuple[int, int] | None = None
+        self._zoom = 1.0
+        self._center = (0.5, 0.5)
+        # A second, small stream for the detector. Requested only when vision is
+        # on: it costs a little ISP bandwidth on every frame.
+        self._want_lores = config.VISION_ENABLED
 
     @property
     def is_streaming(self) -> bool:
         """True while the MJPEG stream is running."""
         return self._streaming
 
+    @property
+    def zoom(self) -> float:
+        """Current digital zoom factor (1.0 = full field of view)."""
+        return self._zoom
+
+    @property
+    def center(self) -> tuple[float, float]:
+        """Current zoom center as (x, y) fractions of the full sensor rectangle."""
+        return self._center
+
     def start_stream(self) -> None:
-        """Start MJPEG streaming at configured resolution."""
+        """Start MJPEG streaming at the configured resolution."""
         from picamera2 import Picamera2
         from picamera2.encoders import MJPEGEncoder
         from picamera2.outputs import FileOutput
@@ -44,50 +91,166 @@ class Camera:
             if self._streaming:
                 return
             self._cam = Picamera2()
-            stream_cfg = self._cam.create_video_configuration(
-                main={"size": (config.STREAM_WIDTH, config.STREAM_HEIGHT)},
-                raw={"size": (1640, 1232)},  # force sensor mode with full crop_limits
-                controls={"FrameRate": config.STREAM_FPS},
-            )
-            self._cam.configure(stream_cfg)
+            self._cam.configure(self._build_stream_config(self._cam))
+            self._full_crop = self._sensor_crop(self._cam)
+            self._lores_size = self._actual_lores_size(self._cam)
             self._output = _StreamOutput()
             self._encoder = MJPEGEncoder()
-            self._cam.options["quality"] = 70  # lower quality = smaller frames
+            self._cam.options["quality"] = config.STREAM_QUALITY
             self._cam.start_recording(self._encoder, FileOutput(self._output))
             self._streaming = True
+            self._apply_zoom()  # re-arm the crop the user had before a stop/start
             log.info(
-                "Stream started: %dx%d @ %dfps",
+                "Stream started: %dx%d @ %dfps q=%d%s",
                 config.STREAM_WIDTH,
                 config.STREAM_HEIGHT,
                 config.STREAM_FPS,
+                config.STREAM_QUALITY,
+                " (+lores for vision)" if self._want_lores else "",
             )
+
+    def _build_stream_config(self, cam):
+        """Build the video configuration, degrading if the raw mode is rejected.
+
+        The raw hint pins a wide sensor mode so `ScalerCrop` has the full field of
+        view to zoom into. Sensors differ (IMX219 vs IMX708), so a rejected mode
+        falls back to letting picamera2 pick one.
+        """
+        main = {"size": (config.STREAM_WIDTH, config.STREAM_HEIGHT)}
+        controls = {"FrameRate": config.STREAM_FPS}
+        lores = None
+        if self._want_lores:
+            lores = {
+                "size": (config.VISION_LORES_WIDTH, config.VISION_LORES_HEIGHT),
+                "format": "YUV420",
+            }
+        raw = {"size": (config.STREAM_RAW_WIDTH, config.STREAM_RAW_HEIGHT)}
+        try:
+            return cam.create_video_configuration(
+                main=main, lores=lores, raw=raw, controls=controls
+            )
+        except Exception as exc:
+            log.warning(
+                "Raw sensor mode %dx%d rejected (%s); letting picamera2 choose",
+                config.STREAM_RAW_WIDTH,
+                config.STREAM_RAW_HEIGHT,
+                exc,
+            )
+            return cam.create_video_configuration(main=main, lores=lores, controls=controls)
+
+    @property
+    def lores_size(self) -> tuple[int, int] | None:
+        """Size of the detector stream, or None when it is not configured.
+
+        picamera2 aligns stream sizes, so this can differ from the requested
+        VISION_LORES_* values. The detector reads it back rather than assuming.
+        """
+        return self._lores_size
+
+    def _actual_lores_size(self, cam) -> tuple[int, int] | None:
+        """Read back the lores size picamera2 settled on."""
+        if not self._want_lores:
+            return None
+        try:
+            lores = cam.camera_configuration().get("lores")
+            if lores:
+                return tuple(int(v) for v in lores["size"])  # type: ignore[return-value]
+        except Exception as exc:
+            log.debug("Could not read back lores size: %s", exc)
+        return (config.VISION_LORES_WIDTH, config.VISION_LORES_HEIGHT)
+
+    @staticmethod
+    def _sensor_crop(cam) -> Rect | None:
+        """Return the sensor's full crop rectangle, or None if unavailable."""
+        try:
+            rect = cam.camera_properties.get("ScalerCropMaximum")
+        except Exception:
+            return None
+        if not rect or len(rect) != 4 or rect[2] <= 0 or rect[3] <= 0:
+            return None
+        return tuple(int(v) for v in rect)  # type: ignore[return-value]
+
+    def set_zoom(self, zoom: float, cx: float | None = None, cy: float | None = None) -> float:
+        """Set the digital zoom factor and optionally re-center it.
+
+        Args:
+            zoom: 1.0 is the full field of view, up to config.ZOOM_MAX.
+            cx: new horizontal center, 0.0-1.0. Unchanged when None.
+            cy: new vertical center, 0.0-1.0. Unchanged when None.
+
+        Returns the zoom factor actually applied (clamped).
+        """
+        with self._lock:
+            self._zoom = max(1.0, min(float(config.ZOOM_MAX), float(zoom)))
+            if cx is not None:
+                self._center = (max(0.0, min(1.0, float(cx))), self._center[1])
+            if cy is not None:
+                self._center = (self._center[0], max(0.0, min(1.0, float(cy))))
+            if self._zoom <= 1.0:
+                self._center = (0.5, 0.5)  # no room to pan at full field of view
+            self._apply_zoom()
+            return self._zoom
+
+    def _apply_zoom(self) -> None:
+        """Push the current zoom/center to the sensor. Caller holds the lock."""
+        if not self._streaming or self._cam is None or self._full_crop is None:
+            return
+        rect = crop_rect(self._full_crop, self._zoom, *self._center)
+        try:
+            self._cam.set_controls({"ScalerCrop": rect})
+        except Exception as exc:  # a rejected crop must not kill the stream
+            log.warning("Could not apply zoom %.1fx: %s", self._zoom, exc)
 
     def stop_stream(self) -> None:
         """Stop MJPEG streaming and release the camera."""
         with self._lock:
             if not self._streaming:
                 return
+            self._streaming = False
+            if self._output is not None:
+                self._output.close_stream()  # wake any /stream generator waiting
             self._cam.stop_recording()
             self._cam.close()
             self._cam = None
             self._output = None
-            self._streaming = False
+            self._encoder = None
+            self._lores_size = None
             log.info("Stream stopped")
 
-    def get_frame(self, timeout: float = 1.0) -> bytes:
-        """Block until a new MJPEG frame is available, then return it.
+    def get_frame(self, last_seq: int = 0, timeout: float = 1.0) -> tuple[int, bytes]:
+        """Wait for a frame newer than `last_seq` and return `(seq, jpeg)`.
 
-        Returns an empty bytes object if the stream is not running.
+        Returns `(last_seq, b"")` if nothing new arrived before the timeout, so
+        callers can re-check whether the stream is still running instead of
+        re-sending a frame the client already has.
         """
         out = self._output
         if out is None:
-            return b""
-        return out.wait_frame(timeout)
+            return (last_seq, b"")
+        return out.wait_frame(last_seq, timeout)
+
+    def capture_lores(self):
+        """Grab the small YUV420 detector frame, or None when unavailable.
+
+        Shape is `(height * 3 // 2, width)`: the luma plane followed by the
+        half-resolution chroma planes. See `lillycam.vision.yuv420_to_rgb`.
+        """
+        # Held across the grab so stop_stream cannot close the camera mid-capture.
+        with self._lock:
+            if not self._streaming or self._cam is None or not self._want_lores:
+                return None
+            try:
+                return self._cam.capture_array("lores")
+            except Exception as exc:
+                log.debug("lores capture failed: %s", exc)
+                return None
 
     def capture_still(self) -> Path:
         """Capture a full-resolution still.
 
         Stops the stream, captures at full sensor resolution, then restarts.
+        The current digital zoom is applied to the still too, so a snapshot
+        frames what the live view was showing.
         Saves to config.CAPTURE_DIR with a timestamp filename.
         Returns the path to the saved image.
         """
@@ -107,6 +270,13 @@ class Camera:
         )
         cam.configure(still_cfg)
         cam.start()
+        if self._zoom > 1.0:
+            full = self._sensor_crop(cam)
+            if full is not None:
+                try:
+                    cam.set_controls({"ScalerCrop": crop_rect(full, self._zoom, *self._center)})
+                except Exception as exc:
+                    log.warning("Could not zoom the still capture: %s", exc)
         time.sleep(2)  # let AGC/AWB settle before capture
         cam.capture_file(str(path))
         cam.close()
@@ -126,21 +296,38 @@ class _StreamOutput(io.BufferedIOBase):
     """Thread-safe io.BufferedIOBase buffer for the latest MJPEG frame.
 
     picamera2's FileOutput requires io.BufferedIOBase, not a plain object.
+    Each frame carries a sequence number so a consumer can tell a fresh frame
+    from the one it already sent and never pad the stream with duplicates.
     """
 
     def __init__(self) -> None:
         self.frame: bytes = b""
+        self.seq: int = 0
+        self._closed = False
         self._cond = threading.Condition()
 
     def write(self, buf: bytes) -> int:
         if buf.startswith(b"\xff\xd8"):  # JPEG start-of-image marker
             with self._cond:
                 self.frame = buf
+                self.seq += 1
                 self._cond.notify_all()
         return len(buf)
 
-    def wait_frame(self, timeout: float = 1.0) -> bytes:
-        """Block until a new frame arrives (avoids busy-spin in the stream route)."""
+    def wait_frame(self, last_seq: int = 0, timeout: float = 1.0) -> tuple[int, bytes]:
+        """Block until a frame newer than `last_seq` arrives.
+
+        Returns `(last_seq, b"")` on timeout or once the stream is closing.
+        """
         with self._cond:
-            self._cond.wait(timeout=timeout)
-            return self.frame
+            if self.seq <= last_seq and not self._closed:
+                self._cond.wait(timeout=timeout)
+            if self._closed or self.seq <= last_seq:
+                return (last_seq, b"")
+            return (self.seq, self.frame)
+
+    def close_stream(self) -> None:
+        """Wake every waiter so generators unblock when the camera stops."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()

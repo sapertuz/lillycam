@@ -133,6 +133,59 @@ body[data-state="watching"] .viewport .vp-on{ display:block; }
   animation:live 1.6s ease-out infinite;
 }
 
+/* detection overlay: boxes are absolutely placed by app.js in feed pixels */
+.det-layer{ position:absolute; inset:0; pointer-events:none; }
+.det-box{
+  position:absolute; border:2px solid var(--eye); border-radius:10px;
+  box-shadow:0 0 0 1px rgba(18,17,16,.55), 0 0 14px var(--eye-glow);
+  transition:left .25s ease, top .25s ease, width .25s ease, height .25s ease;
+}
+.det-box span{
+  position:absolute; left:-2px; top:-24px;
+  padding:3px 8px; border-radius:7px;
+  background:var(--eye); color:var(--ink);
+  font:750 11px/1 var(--font); letter-spacing:.04em; white-space:nowrap;
+}
+/* "Lilly" pill next to the LIVE tag while the detector can see her */
+.spot-tag{
+  position:absolute; top:12px; left:78px;
+  display:inline-flex; align-items:center; gap:6px;
+  padding:6px 11px 6px 9px; border-radius:999px;
+  background:var(--eye); color:var(--ink);
+  font-size:12px; font-weight:800; letter-spacing:.04em;
+  animation:spotin .25s ease-out;
+}
+.spot-tag[hidden]{ display:none; }
+.spot-tag svg{ width:14px; height:14px; }
+@keyframes spotin{ from{ opacity:0; transform:translateY(-4px) scale(.94); } to{ opacity:1; } }
+
+/* zoom control, bottom-right over the feed */
+.zoomctl{
+  position:absolute; right:12px; bottom:12px;
+  display:inline-flex; align-items:center; gap:2px;
+  padding:4px; border-radius:999px;
+  background:rgba(0,0,0,.55); backdrop-filter:blur(4px); -webkit-backdrop-filter:blur(4px);
+  border:1px solid rgba(244,241,234,.14);
+}
+.zbtn{
+  width:34px; height:34px; border-radius:50%;
+  display:grid; place-items:center; cursor:pointer;
+  background:transparent; border:0; color:var(--tux-white);
+  font:700 20px/1 var(--font); padding:0;
+  transition:background .15s, transform .08s;
+}
+.zbtn:active{ transform:scale(.9); background:rgba(244,241,234,.14); }
+.zbtn:disabled{ opacity:.35; cursor:default; transform:none; }
+.zval{
+  min-width:44px; text-align:center;
+  font:800 13px/1 var(--font); color:var(--eye); letter-spacing:.02em;
+}
+/* pan-y keeps the page scrollable past the feed while letting a two-finger
+   pinch reach the zoom handler; once zoomed, a drag pans the crop instead */
+.vp-on .feed{ touch-action:pan-y; }
+body.zoomed .vp-on .feed{ touch-action:none; cursor:grab; }
+body.zoomed .vp-on .feed:active{ cursor:grabbing; }
+
 .wake{ display:flex; justify-content:center; margin-top:-4px; }
 .wake button{
   display:inline-flex; align-items:center; gap:9px;
@@ -259,6 +312,28 @@ input[type=range]::-moz-range-thumb{
 .talk .bars i:nth-child(4){ animation-delay:.45s; }
 @keyframes eq{ 0%,100%{ transform:scaleY(.35);} 50%{ transform:scaleY(1);} }
 .talk-hint{ text-align:center; font-size:12.5px; color:var(--tux-muted); margin-top:9px; }
+
+/* ---------- toggle row (auto-tracking) ---------- */
+.toggle-row{
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+  margin-top:16px; padding-top:15px; border-top:1px solid var(--tux-line);
+}
+.toggle-row[hidden]{ display:none; }
+.toggle-lbl{ display:flex; flex-direction:column; gap:3px; font-size:15px; font-weight:700; }
+.toggle-lbl em{ font-style:normal; font-size:12.5px; font-weight:500; color:var(--tux-muted); }
+.switch{
+  flex:0 0 auto; width:52px; height:31px; padding:3px;
+  border-radius:999px; border:1px solid var(--tux-line);
+  background:var(--tux-surface-2); cursor:pointer;
+  transition:background .18s, border-color .18s;
+}
+.switch i{
+  display:block; width:23px; height:23px; border-radius:50%;
+  background:var(--tux-muted);
+  transition:transform .18s ease, background .18s;
+}
+.switch[aria-checked="true"]{ background:var(--eye); border-color:var(--eye); }
+.switch[aria-checked="true"] i{ transform:translateX(21px); background:var(--ink); }
 
 /* alerts pair */
 .pair{ display:grid; grid-template-columns:1fr 1fr; gap:11px; }

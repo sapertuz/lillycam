@@ -1,0 +1,434 @@
+"""Cat recognition for LillyCam (opt-in).
+
+Runs a quantized SSD MobileNet TFLite detector on the camera's small `lores`
+stream in a background thread, at a deliberately low rate (VISION_FPS). The
+MJPEG encoder gets first call on the CPU, so detection is a passenger: it never
+blocks a frame and it stops whenever the camera is off.
+
+What it feeds:
+  - the web UI, which draws a box over the live view (`/vision/state`)
+  - Web Push, one alert per visit (VISION_NOTIFY)
+  - `ServoTracker`, which pans the base to keep her centered (VISION_TRACK)
+
+The model is not vendored in this repo. Point VISION_MODEL at a downloaded
+`detect.tflite`; see docs/vision.md.
+"""
+
+import importlib
+import logging
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from lillycam import config
+
+log = logging.getLogger(__name__)
+
+# Label set the stock TFLite/Coral COCO detection models are trained against.
+# Used when VISION_LABELS is not set. The gaps are real: the COCO-90 id space
+# has holes, and the models emit ids in this space.
+COCO_90_LABELS = (
+    "person bicycle car motorcycle airplane bus train truck boat traffic_light "
+    "fire_hydrant ??? stop_sign parking_meter bench bird cat dog horse sheep cow "
+    "elephant bear zebra giraffe ??? backpack umbrella ??? ??? handbag tie suitcase "
+    "frisbee skis snowboard sports_ball kite baseball_bat baseball_glove skateboard "
+    "surfboard tennis_racket bottle ??? wine_glass cup fork knife spoon bowl banana "
+    "apple sandwich orange broccoli carrot hot_dog pizza donut cake chair couch "
+    "potted_plant bed ??? dining_table ??? ??? toilet ??? tv laptop mouse remote "
+    "keyboard cell_phone microwave oven toaster sink refrigerator ??? book clock "
+    "vase scissors teddy_bear hair_drier toothbrush"
+).split()
+
+
+@dataclass(frozen=True)
+class Detection:
+    """One detected object, in coordinates normalized to the streamed frame."""
+
+    label: str
+    score: float
+    box: tuple[float, float, float, float]  # (x, y, width, height), each 0.0-1.0
+
+    @property
+    def cx(self) -> float:
+        """Horizontal center of the box, 0.0 (left edge) to 1.0 (right edge)."""
+        return self.box[0] + self.box[2] / 2
+
+    @property
+    def cy(self) -> float:
+        """Vertical center of the box, 0.0 (top) to 1.0 (bottom)."""
+        return self.box[1] + self.box[3] / 2
+
+    def as_dict(self) -> dict:
+        """JSON-friendly form for the web UI overlay."""
+        return {"label": self.label, "score": round(self.score, 3), "box": [round(v, 4) for v in self.box]}
+
+
+# --- Frame conversion -------------------------------------------------------
+
+def yuv420_to_rgb(arr: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Convert a planar YUV420 lores buffer to an RGB uint8 image.
+
+    picamera2 hands back a `(height * 3 // 2, stride)` array: the luma plane,
+    then the half-resolution U and V planes. Doing the BT.601 conversion in
+    numpy avoids pulling OpenCV onto the Pi for one colour transform.
+    """
+    y = arr[:height, :width].astype(np.int32)
+    quarter = height // 4
+    u = arr[height:height + quarter, :width].reshape(height // 2, width // 2)
+    v = arr[height + quarter:height + 2 * quarter, :width].reshape(height // 2, width // 2)
+    # int32 throughout: the fixed-point coefficients below do not fit in int16.
+    u = u.repeat(2, axis=0).repeat(2, axis=1).astype(np.int32) - 128
+    v = v.repeat(2, axis=0).repeat(2, axis=1).astype(np.int32) - 128
+
+    rgb = np.empty((height, width, 3), dtype=np.int32)
+    rgb[:, :, 0] = y + ((91881 * v) >> 16)                          # R
+    rgb[:, :, 1] = y - ((22554 * u + 46802 * v) >> 16)              # G
+    rgb[:, :, 2] = y + ((116130 * u) >> 16)                         # B
+    return np.clip(rgb, 0, 255).astype(np.uint8)
+
+
+def resize_nn(img: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
+    """Nearest-neighbour resize. Cheap, and plenty for a 300x300 detector input."""
+    h, w = img.shape[:2]
+    yi = (np.arange(out_h) * h) // out_h
+    xi = (np.arange(out_w) * w) // out_w
+    return img[yi][:, xi]
+
+
+def load_labels(path: str | Path) -> list[str]:
+    """Read a labels file, tolerating the "0  person" indexed format."""
+    labels = []
+    for line in Path(path).read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(maxsplit=1)
+        labels.append(parts[1] if len(parts) == 2 and parts[0].isdigit() else line)
+    return labels
+
+
+# --- Interpreter ------------------------------------------------------------
+
+_RUNTIMES = (
+    ("ai_edge_litert.interpreter", "Interpreter"),  # current Google runtime
+    ("tflite_runtime.interpreter", "Interpreter"),  # classic standalone runtime
+    ("tensorflow.lite", "Interpreter"),             # full TensorFlow, if present
+)
+
+
+def _make_interpreter(model_path: Path, num_threads: int):
+    """Load a TFLite interpreter from whichever runtime is installed."""
+    tried = []
+    for mod_name, attr in _RUNTIMES:
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            tried.append(mod_name)
+            continue
+        cls = getattr(mod, attr)
+        try:
+            return cls(model_path=str(model_path), num_threads=num_threads)
+        except TypeError:  # older runtimes have no num_threads argument
+            return cls(model_path=str(model_path))
+    raise RuntimeError(
+        "No TFLite runtime found (tried: " + ", ".join(tried) + "). "
+        "Install one with 'pip install ai-edge-litert' (see docs/vision.md)."
+    )
+
+
+def _map_outputs(details: list[dict]) -> tuple[int, int, int]:
+    """Return the (boxes, classes, scores) output tensor indices.
+
+    Exporters disagree on output order, so match on tensor name first and fall
+    back to the conventional boxes/classes/scores/count layout.
+    """
+    idx = {"boxes": None, "classes": None, "scores": None}
+    for i, d in enumerate(details):
+        name = d.get("name", "").lower()
+        if idx["boxes"] is None and ("box" in name or "location" in name):
+            idx["boxes"] = i
+        elif idx["classes"] is None and ("class" in name or "categor" in name):
+            idx["classes"] = i
+        elif idx["scores"] is None and "score" in name:
+            idx["scores"] = i
+    if None in idx.values():
+        return (0, 1, 2)
+    return (idx["boxes"], idx["classes"], idx["scores"])
+
+
+# --- Detector ---------------------------------------------------------------
+
+class Detector:
+    """Background cat detector reading the camera's lores stream.
+
+    Args:
+        camera: the Camera instance to pull frames from.
+        on_arrival: called with the Detection when she shows up after being
+            away, rate-limited by VISION_NOTIFY_COOLDOWN. Used for Web Push.
+        tracker: optional ServoTracker fed every detection.
+    """
+
+    def __init__(self, camera, on_arrival=None, tracker=None) -> None:
+        self._camera = camera
+        self._on_arrival = on_arrival
+        self._tracker = tracker
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._state_lock = threading.Lock()
+
+        self._detections: list[Detection] = []
+        self._present = False
+        self._last_hit = 0.0
+        self._last_notify = 0.0
+        self._last_infer_ms = 0.0
+        self._error: str | None = None
+
+        self._wanted = {c.strip().lower() for c in config.VISION_CLASSES.split(",") if c.strip()}
+        self._interpreter = None
+        self._input_size = (300, 300)
+        self._input_dtype = np.uint8
+        self._out_idx = (0, 1, 2)
+        self._labels: list[str] = []
+
+    # --- lifecycle ---
+
+    def start(self) -> None:
+        """Load the model and start the detection thread.
+
+        Raises if the model or a TFLite runtime is missing, so startup can log
+        the misconfiguration and carry on without vision.
+        """
+        self._load_model()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="vision", daemon=True)
+        self._thread.start()
+        log.info(
+            "Vision started: %s at %.1f fps, looking for %s",
+            config.VISION_MODEL.name,
+            config.VISION_FPS,
+            ", ".join(sorted(self._wanted)) or "anything",
+        )
+
+    def stop(self) -> None:
+        """Stop the detection thread."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+
+    def close(self) -> None:
+        """Alias for stop() so __main__ can shut every peripheral down alike."""
+        self.stop()
+
+    def _load_model(self) -> None:
+        model = config.VISION_MODEL
+        if not model.exists():
+            raise FileNotFoundError(
+                f"Detection model not found at {model}. Download one and set "
+                "VISION_MODEL in .env (see docs/vision.md)."
+            )
+        threads = 2 if config.IS_PRO else 1
+        self._interpreter = _make_interpreter(model, threads)
+        self._interpreter.allocate_tensors()
+
+        inp = self._interpreter.get_input_details()[0]
+        self._input_size = (int(inp["shape"][2]), int(inp["shape"][1]))  # (width, height)
+        self._input_dtype = inp["dtype"]
+        self._out_idx = _map_outputs(self._interpreter.get_output_details())
+
+        if config.VISION_LABELS:
+            self._labels = load_labels(config.VISION_LABELS)
+        else:
+            self._labels = list(COCO_90_LABELS)
+
+    # --- state for the web UI ---
+
+    def state(self) -> dict:
+        """Snapshot of what the detector currently believes, for `/vision/state`."""
+        with self._state_lock:
+            seen_ago = (time.monotonic() - self._last_hit) if self._last_hit else None
+            return {
+                "enabled": True,
+                "running": self._thread is not None and self._thread.is_alive(),
+                "present": self._present,
+                "seen_ago": round(seen_ago, 1) if seen_ago is not None else None,
+                "detections": [d.as_dict() for d in self._detections],
+                "infer_ms": round(self._last_infer_ms),
+                "can_track": self._tracker is not None,
+                "tracking": bool(self._tracker and self._tracker.enabled),
+                "error": self._error,
+            }
+
+    # --- thread ---
+
+    def _run(self) -> None:
+        period = 1.0 / max(0.1, config.VISION_FPS)
+        while not self._stop.is_set():
+            started = time.monotonic()
+            try:
+                self._tick()
+            except Exception as exc:  # one bad frame must never kill the thread
+                log.warning("Vision tick failed: %s", exc)
+                with self._state_lock:
+                    self._error = str(exc)
+            self._stop.wait(max(0.05, period - (time.monotonic() - started)))
+
+    def _tick(self) -> None:
+        if not self._camera.is_streaming:
+            self._forget()  # nothing to see while the camera naps
+            return
+        size = self._camera.lores_size
+        frame = self._camera.capture_lores()
+        if frame is None or size is None:
+            return
+
+        t0 = time.monotonic()
+        rgb = yuv420_to_rgb(frame, size[0], size[1])
+        dets = self._infer(rgb)
+        infer_ms = (time.monotonic() - t0) * 1000
+
+        now = time.monotonic()
+        arrived = None
+        with self._state_lock:
+            self._detections = dets
+            self._last_infer_ms = infer_ms
+            self._error = None
+            if dets:
+                self._last_hit = now
+                if not self._present:
+                    self._present = True
+                    if now - self._last_notify >= config.VISION_NOTIFY_COOLDOWN:
+                        self._last_notify = now
+                        arrived = dets[0]
+            elif self._present and (now - self._last_hit) > config.VISION_PRESENCE_HOLD:
+                self._present = False
+
+        if arrived is not None and self._on_arrival is not None:
+            self._fire_arrival(arrived)
+        if dets and self._tracker is not None:
+            self._tracker.update(dets[0])
+
+    def _forget(self) -> None:
+        """Drop detection state when the camera is off."""
+        with self._state_lock:
+            if self._detections or self._present:
+                self._detections = []
+                self._present = False
+
+    def _fire_arrival(self, det: Detection) -> None:
+        try:
+            self._on_arrival(det)
+        except Exception as exc:  # a notification must never break detection
+            log.warning("Arrival callback failed: %s", exc)
+
+    # --- inference ---
+
+    def _infer(self, rgb: np.ndarray) -> list[Detection]:
+        """Run the model over one RGB frame and return the wanted detections."""
+        w, h = self._input_size
+        tensor = resize_nn(rgb, w, h)
+        if self._input_dtype == np.float32:
+            tensor = (tensor.astype(np.float32) - 127.5) / 127.5
+        tensor = np.expand_dims(tensor.astype(self._input_dtype), axis=0)
+
+        interp = self._interpreter
+        interp.set_tensor(interp.get_input_details()[0]["index"], tensor)
+        interp.invoke()
+
+        out = interp.get_output_details()
+        bi, ci, si = self._out_idx
+        boxes = interp.get_tensor(out[bi]["index"])[0]
+        classes = interp.get_tensor(out[ci]["index"])[0]
+        scores = interp.get_tensor(out[si]["index"])[0]
+
+        found = []
+        for box, cls, score in zip(boxes, classes, scores):
+            if score < config.VISION_THRESHOLD:
+                continue
+            label = self._label_for(int(cls))
+            if self._wanted and label.lower() not in self._wanted:
+                continue
+            ymin, xmin, ymax, xmax = (float(v) for v in box)
+            x = max(0.0, min(1.0, xmin))
+            y = max(0.0, min(1.0, ymin))
+            found.append(
+                Detection(
+                    label=label,
+                    score=float(score),
+                    box=(x, y, max(0.0, min(1.0, xmax) - x), max(0.0, min(1.0, ymax) - y)),
+                )
+            )
+        found.sort(key=lambda d: d.score, reverse=True)
+        return found
+
+    def _label_for(self, class_id: int) -> str:
+        if 0 <= class_id < len(self._labels):
+            return self._labels[class_id]
+        return str(class_id)
+
+
+# --- Servo auto-tracking ----------------------------------------------------
+
+class ServoTracker:
+    """Pans the base so the detected cat stays near the middle of the frame.
+
+    Proportional control with a deadband: small offsets are ignored so the base
+    is not permanently hunting, and each correction is capped so a false
+    detection can only swing the unit a few degrees.
+    """
+
+    def __init__(self, servo, enabled: bool | None = None) -> None:
+        self._servo = servo
+        self._enabled = config.VISION_TRACK if enabled is None else bool(enabled)
+        self._last_move = 0.0
+
+    @property
+    def enabled(self) -> bool:
+        """True while auto-tracking is armed."""
+        return self._enabled
+
+    def set_enabled(self, on: bool) -> bool:
+        """Arm or disarm auto-tracking. Returns the new state."""
+        self._enabled = bool(on)
+        log.info("Auto-tracking %s", "on" if self._enabled else "off")
+        return self._enabled
+
+    def update(self, det: Detection) -> bool:
+        """Consider one detection and pan if she has drifted off center.
+
+        Returns True if the servo was moved.
+        """
+        if not self._enabled or self._servo is None:
+            return False
+        # Never move the base with nobody watching. With CAMERA_OFF_ON_IDLE the
+        # camera would already be off, but that is switchable and the servo is
+        # not something to run unattended.
+        from lillycam.control import lock
+
+        if not lock.in_use():
+            return False
+        now = time.monotonic()
+        if now - self._last_move < config.VISION_TRACK_INTERVAL:
+            return False
+
+        offset = det.cx - 0.5  # positive means she is right of center
+        if abs(offset) < config.VISION_TRACK_DEADBAND:
+            return False
+
+        step = offset * config.VISION_TRACK_GAIN
+        step = max(-config.VISION_TRACK_STEP_MAX, min(config.VISION_TRACK_STEP_MAX, step))
+        if config.VISION_TRACK_INVERT:
+            step = -step
+
+        target = self._servo.angle + step
+        target = max(float(config.SERVO_MIN_ANGLE), min(float(config.SERVO_MAX_ANGLE), target))
+        if abs(target - self._servo.angle) < 1.0:
+            return False  # already at the travel limit
+
+        self._last_move = now
+        log.debug("Tracking: offset %.2f -> %.1f deg", offset, target)
+        self._servo.move_to(target)
+        return True
