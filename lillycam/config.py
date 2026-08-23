@@ -195,8 +195,11 @@ VISION_LABELS: str = _str("VISION_LABELS", "")
 VISION_FPS: float = _float("VISION_FPS", _model_default("VISION_FPS", 1.0))  # inferences per second
 VISION_THRESHOLD: float = _float("VISION_THRESHOLD", 0.45)  # min detection score
 VISION_CLASSES: str = _str("VISION_CLASSES", "cat")  # comma-separated label names to look for
-VISION_LORES_WIDTH: int = _int("VISION_LORES_WIDTH", 320)  # detector input stream (must be <= stream size)
-VISION_LORES_HEIGHT: int = _int("VISION_LORES_HEIGHT", 240)
+# The detector's own small stream. Height 0 derives it from the main stream's
+# aspect ratio, which is what you want: a 4:3 lores taken off a 16:9 stream is
+# squeezed horizontally, and a squeezed cat looks less like a cat to the model.
+VISION_LORES_WIDTH: int = _int("VISION_LORES_WIDTH", 320)
+VISION_LORES_HEIGHT: int = _int("VISION_LORES_HEIGHT", 0)
 # Presence hysteresis: how long a detection keeps counting as "present" after
 # the last hit, so a cat that turns her head does not flap the state.
 VISION_PRESENCE_HOLD: float = _float("VISION_PRESENCE_HOLD", 6.0)

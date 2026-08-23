@@ -27,6 +27,9 @@ from lillycam import config
 
 log = logging.getLogger(__name__)
 
+# Detections below this are not worth keeping even for diagnosis.
+_RAW_FLOOR = 0.10
+
 # Label set the stock TFLite/Coral COCO detection models are trained against.
 # Used when VISION_LABELS is not set. The gaps are real: the COCO-90 id space
 # has holes, and the models emit ids in this space.
@@ -195,6 +198,11 @@ class Detector:
         self._last_notify = 0.0
         self._last_infer_ms = 0.0
         self._error: str | None = None
+        # Everything the model saw last tick, before the class filter and the
+        # score threshold. This is what answers "why was she not spotted?":
+        # too low a score, the wrong label, or genuinely nothing there.
+        self._last_raw: list[Detection] = []
+        self._last_frame = None  # the RGB frame those came from
 
         self._wanted = {c.strip().lower() for c in config.VISION_CLASSES.split(",") if c.strip()}
         self._interpreter = None
@@ -338,6 +346,30 @@ class Detector:
 
     # --- inference ---
 
+    def debug(self) -> dict:
+        """Everything the model saw last tick, unfiltered, for diagnosis.
+
+        `/vision/state` only reports what survived VISION_CLASSES and
+        VISION_THRESHOLD. When something in frame is not being spotted, the
+        useful question is what the model called it and how sure it was.
+        """
+        with self._state_lock:
+            raw = [d.as_dict() for d in self._last_raw]
+            shape = None if self._last_frame is None else list(self._last_frame.shape[:2])
+        return {
+            "enabled": True,
+            "raw": raw,
+            "frame": shape,  # (height, width) of what the detector actually reads
+            "infer_ms": round(self._last_infer_ms),
+            "threshold": config.VISION_THRESHOLD,
+            "classes": sorted(self._wanted),
+        }
+
+    def last_frame(self):
+        """The RGB frame the detector last read, or None before the first tick."""
+        with self._state_lock:
+            return self._last_frame
+
     def _infer(self, rgb: np.ndarray) -> list[Detection]:
         """Run the model over one RGB frame and return the wanted detections."""
         w, h = self._input_size
@@ -357,23 +389,30 @@ class Detector:
         scores = interp.get_tensor(out[si]["index"])[0]
 
         found = []
+        raw = []
         for box, cls, score in zip(boxes, classes, scores):
-            if score < config.VISION_THRESHOLD:
+            if score < _RAW_FLOOR:
                 continue
             label = self._label_for(int(cls))
-            if self._wanted and label.lower() not in self._wanted:
-                continue
             ymin, xmin, ymax, xmax = (float(v) for v in box)
             x = max(0.0, min(1.0, xmin))
             y = max(0.0, min(1.0, ymin))
-            found.append(
-                Detection(
-                    label=label,
-                    score=float(score),
-                    box=(x, y, max(0.0, min(1.0, xmax) - x), max(0.0, min(1.0, ymax) - y)),
-                )
+            det = Detection(
+                label=label,
+                score=float(score),
+                box=(x, y, max(0.0, min(1.0, xmax) - x), max(0.0, min(1.0, ymax) - y)),
             )
+            raw.append(det)
+            if score < config.VISION_THRESHOLD:
+                continue
+            if self._wanted and label.lower() not in self._wanted:
+                continue
+            found.append(det)
+        raw.sort(key=lambda d: d.score, reverse=True)
         found.sort(key=lambda d: d.score, reverse=True)
+        with self._state_lock:
+            self._last_raw = raw[:10]
+            self._last_frame = rgb
         return found
 
     def _label_for(self, class_id: int) -> str:

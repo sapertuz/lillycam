@@ -149,7 +149,13 @@ class _StubInterpreter:
 
 
 def _detector_with(boxes, classes, scores, wanted="cat"):
+    import threading
+
     det = Detector.__new__(Detector)  # bypass __init__: no camera needed
+    det._state_lock = threading.Lock()
+    det._last_raw = []
+    det._last_frame = None
+    det._last_infer_ms = 0.0
     det._interpreter = _StubInterpreter(boxes, classes, scores)
     det._input_size = (300, 300)
     det._input_dtype = np.uint8
@@ -281,3 +287,85 @@ def test_tracker_respects_the_servo_travel_limits(held):
     tracker = ServoTracker(servo, enabled=True)
     assert tracker.update(_cat_at(0.95)) is False  # already at the end of travel
     assert servo.moves == []
+
+
+# --- the unfiltered view used to diagnose a miss ---
+
+def test_raw_detections_survive_the_class_filter():
+    """A cat read as a dog vanishes from the results but must stay diagnosable."""
+    det = _detector_with(
+        boxes=[[0.1, 0.2, 0.5, 0.6]],
+        classes=[17],  # dog: this model confuses it with cat readily
+        scores=[0.8],
+    )
+    assert det._infer(FRAME) == []                    # filtered out of the overlay
+    raw = det.debug()["raw"]
+    assert [d["label"] for d in raw] == ["dog"]       # but visible in the debug view
+
+
+def test_raw_detections_survive_the_threshold():
+    """A cat just under the threshold is the other common cause of a miss."""
+    det = _detector_with(
+        boxes=[[0.1, 0.2, 0.5, 0.6]],
+        classes=[16],
+        scores=[config.VISION_THRESHOLD - 0.1],
+    )
+    assert det._infer(FRAME) == []
+    raw = det.debug()["raw"]
+    assert raw and raw[0]["label"] == "cat"
+
+
+def test_raw_detections_drop_the_truly_worthless():
+    """Ten near-zero boxes per frame are noise, not diagnosis."""
+    det = _detector_with(boxes=[[0.1, 0.2, 0.5, 0.6]], classes=[16], scores=[0.01])
+    det._infer(FRAME)
+    assert det.debug()["raw"] == []
+
+
+def test_debug_reports_the_filters_in_force():
+    """So a miss can be read against the settings that caused it."""
+    det = _detector_with(boxes=[[0.1, 0.2, 0.5, 0.6]], classes=[16], scores=[0.9])
+    det._infer(FRAME)
+    d = det.debug()
+    assert d["classes"] == ["cat"]
+    assert d["threshold"] == config.VISION_THRESHOLD
+    assert d["frame"] == [FRAME.shape[0], FRAME.shape[1]]
+
+
+# --- the detector frame must not be squeezed ---
+
+def test_lores_matches_a_16_9_stream():
+    """A 4:3 lores off a 16:9 stream is squeezed, which costs accuracy."""
+    from lillycam.camera import lores_size
+
+    assert lores_size((1280, 720)) == (320, 180)
+
+
+def test_lores_matches_a_4_3_stream():
+    from lillycam.camera import lores_size
+
+    assert lores_size((640, 480)) == (320, 240)
+
+
+def test_lores_sides_are_even():
+    """YUV420 chroma planes are half resolution, so odd sides do not reshape."""
+    from lillycam.camera import lores_size
+
+    for main in [(1280, 720), (640, 480), (1920, 1080), (854, 480), (1024, 576)]:
+        w, h = lores_size(main)
+        assert w % 2 == 0 and h % 2 == 0, main
+
+
+def test_lores_never_exceeds_the_main_stream():
+    """The Smooth preset can be smaller than the requested detector stream."""
+    from lillycam.camera import lores_size
+
+    w, h = lores_size((240, 136))
+    assert w <= 240 and h <= 136
+
+
+def test_an_explicit_lores_height_still_wins(monkeypatch):
+    from lillycam.camera import lores_size
+
+    monkeypatch.setattr(config, "VISION_LORES_HEIGHT", 240)
+    assert lores_size((1280, 720)) == (320, 240)

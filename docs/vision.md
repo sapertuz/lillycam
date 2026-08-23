@@ -108,6 +108,40 @@ the quickest way to confirm the whole pipeline is alive: pointed at a room it
 should report furniture and people, and a coherent list is proof the frame
 conversion and the labels are both right.
 
+## When something in frame is not spotted
+
+`/vision/state` only reports what survived `VISION_CLASSES` and
+`VISION_THRESHOLD`, which is exactly the information you do not have when
+nothing shows up. `/vision/debug` reports what the model saw before either
+filter:
+
+```bash
+curl -sk https://<host>:5000/vision/debug | python3 -m json.tool
+```
+
+There are only three answers, and this tells them apart:
+
+| What you see | What it means |
+|---|---|
+| `cat` listed below `threshold` | Lower `VISION_THRESHOLD` |
+| `dog` (or `bear`, `teddy bear`) where the cat is | The model mislabelled her; add those to `VISION_CLASSES` |
+| Nothing near her at all | She is too small in frame. Zoom in: the detector reads the same crop the live view does, so zooming makes her bigger to the model too |
+
+That last one is the common case with a wide-angle lens. A 300x300 detector is
+poor at small objects, and a cat across the room is a small object.
+
+`/vision/debug/frame.jpg` returns the exact frame the detector read, which is
+worth a look if you suspect the image itself rather than the model. It needs the
+control slot, since it is a camera image.
+
+**Cats and dogs.** This model confuses the two constantly, especially at small
+sizes and odd poses. On a cam whose only animal is your cat, accepting both
+costs nothing and helps a lot:
+
+```ini
+VISION_CLASSES=cat,dog
+```
+
 ## Tuning
 
 | Setting | Default | What it does |
@@ -115,7 +149,8 @@ conversion and the labels are both right.
 | `VISION_FPS` | 1.0 / 3.0 | Inferences per second. The single biggest CPU lever |
 | `VISION_THRESHOLD` | 0.45 | Minimum score. Lower catches more, and more false positives |
 | `VISION_CLASSES` | `cat` | Comma-separated labels. Empty means report anything |
-| `VISION_LORES_WIDTH/HEIGHT` | 320x240 | The small stream the detector reads. Must be no larger than the main stream |
+| `VISION_LORES_WIDTH` | 320 | Width of the small stream the detector reads |
+| `VISION_LORES_HEIGHT` | 0 (auto) | 0 derives it from the main stream's aspect ratio. Pinning a different shape squeezes the detector's frame, which costs accuracy |
 | `VISION_PRESENCE_HOLD` | 6.0 | Seconds she stays "present" after the last hit, so a turned head does not flap the state |
 
 A cat that only registers when she is close is normal for a 300x300 detector

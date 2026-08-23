@@ -410,6 +410,45 @@ def vision_state():
     return jsonify(detector.state())
 
 
+@bp.route("/vision/debug")
+def vision_debug():
+    """What the model saw last tick, before the class and score filters.
+
+    The answer to "there is a cat in the frame and nothing happened" is always
+    one of: it scored below VISION_THRESHOLD, it was labelled something else
+    (this model confuses cats and dogs readily), or it genuinely was not found.
+    Only the unfiltered list can tell those apart.
+    """
+    detector = current_app.detector
+    if detector is None:
+        return jsonify(enabled=False, raw=[])
+    return jsonify(detector.debug())
+
+
+@bp.route("/vision/debug/frame.jpg")
+def vision_debug_frame():
+    """The exact frame the detector last read, as a JPEG.
+
+    Guarded: it is a camera image, unlike the label list above.
+    """
+    if not _has_control():
+        return _locked_response()
+    detector = current_app.detector
+    if detector is None:
+        return jsonify(error="Cat recognition not available"), 503
+    frame = detector.last_frame()
+    if frame is None:
+        return jsonify(error="No frame yet; is the camera on?"), 503
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.fromarray(frame).save(buf, format="JPEG", quality=80)
+    return Response(buf.getvalue(), mimetype="image/jpeg",
+                    headers={"Cache-Control": "no-store"})
+
+
 @bp.route("/vision/track", methods=["POST"])
 def vision_track():
     """Arm or disarm servo auto-tracking.

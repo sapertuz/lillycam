@@ -62,6 +62,25 @@ def clamp_center(zoom: float, c: float) -> float:
     return max(half, min(1.0 - half, c))
 
 
+def lores_size(main: tuple[int, int]) -> tuple[int, int]:
+    """Size for the detector stream, matching the main stream's shape.
+
+    A lores of a different aspect ratio than the main stream is squeezed by the
+    ISP, and a distorted frame costs detection accuracy for no benefit. So the
+    height is derived from the main stream unless VISION_LORES_HEIGHT pins it.
+    Both sides are forced even, which YUV420's half-resolution chroma planes
+    require, and neither may exceed the main stream.
+    """
+    main_w, main_h = main
+    width = min(config.VISION_LORES_WIDTH, main_w)
+    if config.VISION_LORES_HEIGHT:
+        height = min(config.VISION_LORES_HEIGHT, main_h)
+    else:
+        height = round(width * main_h / main_w)
+    height = min(height, main_h)
+    return (max(2, int(width) // 2 * 2), max(2, int(height) // 2 * 2))
+
+
 class Camera:
     """Manages the Pi Camera for streaming, zoom, and still capture."""
 
@@ -172,15 +191,7 @@ class Camera:
         controls = {"FrameRate": stream_settings.fps}
         lores = None
         if self._want_lores:
-            # The detector stream cannot be larger than the main one, which the
-            # Sharp preset makes easy to forget.
-            lores = {
-                "size": (
-                    min(config.VISION_LORES_WIDTH, stream_settings.width),
-                    min(config.VISION_LORES_HEIGHT, stream_settings.height),
-                ),
-                "format": "YUV420",
-            }
+            lores = {"size": lores_size(main["size"]), "format": "YUV420"}
         raw_size = self._raw_size(cam, main["size"])
         if raw_size is not None:
             try:
@@ -214,7 +225,7 @@ class Camera:
                 return tuple(int(v) for v in lores["size"])  # type: ignore[return-value]
         except Exception as exc:
             log.debug("Could not read back lores size: %s", exc)
-        return (config.VISION_LORES_WIDTH, config.VISION_LORES_HEIGHT)
+        return lores_size((stream_settings.width, stream_settings.height))
 
     @staticmethod
     def _sensor_crop(cam) -> Rect | None:
