@@ -26,10 +26,15 @@ def _notify_arrival(det) -> None:
     """
     from lillycam.settings import prefs
 
-    if not (prefs.get("vision_notify") and config.PUSH_ENABLED):
+    if not prefs.get("vision_notify"):
+        log.info("Spotted %s (%d%%), but alerts are off in Settings", det.label, int(det.score * 100))
+        return
+    if not config.PUSH_ENABLED:
+        log.warning("Spotted %s but PUSH_ENABLED is off, so no alert can be sent", det.label)
         return
     from lillycam.web.push import send_to_all
 
+    log.info("Spotted %s (%d%%); sending an alert", det.label, int(det.score * 100))
     send_to_all(
         {
             "title": "Lilly is here",

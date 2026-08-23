@@ -226,9 +226,22 @@ def _settings_payload() -> dict:
             "vision": detector is not None,
             "vision_reason": config.VISION_REFUSED or _vision_reason(detector),
             "tracking": current_app.tracker is not None,
-            "push": config.PUSH_ENABLED,
+            # Whether push really came up, not just whether it was asked for:
+            # PUSH_ENABLED with pywebpush missing registers no blueprint, and
+            # the panel should not offer alerts that can never be sent.
+            "push": "push" in current_app.blueprints,
+            "push_reason": None if "push" in current_app.blueprints else _push_reason(),
         },
     }
+
+
+def _push_reason() -> str:
+    """Why alerts are unavailable, when they are."""
+    from lillycam import config
+
+    if not config.PUSH_ENABLED:
+        return "Set PUSH_ENABLED in .env (needs HTTPS) and restart"
+    return "PUSH_ENABLED is set but Web Push did not start; is pywebpush installed?"
 
 
 def _version() -> str:

@@ -501,6 +501,13 @@ function paintSettings(d) {
   const trackSw = sheet.querySelector('.switch[data-pref="vision_track"]');
   if (trackSw) trackSw.closest(".toggle-row").hidden = !can.tracking;
 
+  // "Alert me" cannot do anything without Web Push, so say so rather than
+  // leaving a switch that silently does nothing.
+  const notifySw = sheet.querySelector('.switch[data-pref="vision_notify"]');
+  if (notifySw) notifySw.closest(".toggle-row").classList.toggle("off", !can.push);
+  const pushNote = document.getElementById("push-note");
+  if (pushNote) pushNote.textContent = can.push ? "" : (can.push_reason || "");
+
   // Turning detection on from the panel should start the overlay right away.
   if (camOn && haveControl && can.vision && d.prefs && d.prefs.vision_detect) startVisionPolling();
 
@@ -509,7 +516,7 @@ function paintSettings(d) {
     ["Model", d.model === "pro" ? "LillyCam Pro" : "LillyCam"],
     ["Version", d.version || "-"],
     ["Stream", `${d.stream.width}\u00d7${d.stream.height} @ ${d.stream.fps}`],
-    ["Alerts", can.push ? "available" : "off"],
+    ["Alerts", can.push ? "ready" : "off"],
   ];
   for (const [k, v] of rows) {
     const dt = document.createElement("dt"); dt.textContent = k;

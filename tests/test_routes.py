@@ -438,3 +438,27 @@ def test_suspend_from_a_non_holder_is_ignored(client):
     c, *_ = client
     other = c.application.test_client()
     assert other.post("/session/suspend").get_json() == {"ok": False}
+
+
+def test_alerts_report_unavailable_when_push_did_not_start(client, settings_dir):
+    """PUSH_ENABLED with a broken install must not promise working alerts."""
+    c, *_ = client
+    a = c.get("/settings").get_json()["available"]
+    assert a["push"] is False           # no push blueprint on this test app
+    assert a["push_reason"]
+
+
+def test_alerts_report_ready_when_the_push_blueprint_is_registered(settings_dir):
+    """The panel keys off the blueprint, which is what actually serves push."""
+    from flask import Blueprint
+
+    from lillycam.app import create_app
+
+    lock.reset()
+    app = create_app(camera=_mock_camera())
+    app.register_blueprint(Blueprint("push", __name__))
+    app.config["TESTING"] = True
+    with app.test_client() as c:
+        c.post("/session/claim")
+        a = c.get("/settings").get_json()["available"]
+        assert a["push"] is True and a["push_reason"] is None

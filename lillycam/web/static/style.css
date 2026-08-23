@@ -480,8 +480,8 @@ body.fs .spot-tag{ top:calc(14px + var(--sa-top)); left:calc(80px + var(--sa-lef
   margin:0 0 10px; font-size:12px; font-weight:750;
   letter-spacing:.13em; text-transform:uppercase; color:var(--eye);
 }
-.set-group.off{ opacity:.5; }
-.set-group.off .switch{ pointer-events:none; }
+.set-group.off, .toggle-row.off{ opacity:.5; }
+.set-group.off .switch, .toggle-row.off .switch{ pointer-events:none; }
 .set-note{ margin:10px 2px 4px; font-size:12.5px; line-height:1.45; color:var(--tux-muted); }
 .set-note code{ font-size:12px; color:var(--tux-white); }
 .set-note:empty{ display:none; }

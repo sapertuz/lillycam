@@ -163,4 +163,14 @@ def send_to_all(payload: dict) -> tuple[int, int]:
     if pruned:
         with _lock:
             _save_subs(keep)
+    # Log the outcome either way. A silent success is indistinguishable from a
+    # notification that never fired, which makes "did my phone not buzz because
+    # of the detector or because of push?" impossible to answer from the logs.
+    if not subs:
+        log.warning("Push requested but no browser has subscribed yet")
+    else:
+        log.info(
+            "Push sent to %d of %d subscriber(s)%s",
+            sent, len(subs), f", {pruned} pruned" if pruned else "",
+        )
     return sent, pruned
