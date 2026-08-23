@@ -218,14 +218,26 @@ class Camera:
 
     @staticmethod
     def _sensor_crop(cam) -> Rect | None:
-        """Return the sensor's full crop rectangle, or None if unavailable."""
+        """Return the sensor's full crop rectangle, or None if unavailable.
+
+        `ScalerCropMaximum` only becomes valid once the camera is configured
+        (it reads (0,0,0,0) before that), so fall back to the pixel array size,
+        which is populated from the start. Without a rectangle here zoom would
+        silently do nothing.
+        """
         try:
-            rect = cam.camera_properties.get("ScalerCropMaximum")
+            props = cam.camera_properties
         except Exception:
             return None
-        if not rect or len(rect) != 4 or rect[2] <= 0 or rect[3] <= 0:
-            return None
-        return tuple(int(v) for v in rect)  # type: ignore[return-value]
+        rect = props.get("ScalerCropMaximum")
+        if rect and len(rect) == 4 and rect[2] > 0 and rect[3] > 0:
+            return tuple(int(v) for v in rect)  # type: ignore[return-value]
+        size = props.get("PixelArraySize")
+        if size and len(size) == 2 and size[0] > 0 and size[1] > 0:
+            log.info("ScalerCropMaximum unset; using the pixel array %dx%d", *size)
+            return (0, 0, int(size[0]), int(size[1]))
+        log.warning("Sensor crop rectangle unavailable; digital zoom is disabled")
+        return None
 
     def set_zoom(self, zoom: float, cx: float | None = None, cy: float | None = None) -> float:
         """Set the digital zoom factor and optionally re-center it.
@@ -342,18 +354,25 @@ class Camera:
         from picamera2 import Picamera2
 
         cam = Picamera2()
-        still_cfg = cam.create_still_configuration(
-            main={"size": (config.STILL_WIDTH, config.STILL_HEIGHT)}
-        )
+        # No configured size means the sensor's full resolution, which is also
+        # its full field of view. A pinned size of a different aspect would crop.
+        if config.STILL_WIDTH and config.STILL_HEIGHT:
+            still_cfg = cam.create_still_configuration(
+                main={"size": (config.STILL_WIDTH, config.STILL_HEIGHT)}
+            )
+        else:
+            still_cfg = cam.create_still_configuration()
         cam.configure(still_cfg)
+        # Set the crop unconditionally: at 1x this is the whole sensor, which
+        # also overrides libcamera's habit of narrowing the crop to match the
+        # output aspect ratio.
+        full = self._sensor_crop(cam)
+        if full is not None:
+            try:
+                cam.set_controls({"ScalerCrop": crop_rect(full, self._zoom, *self._center)})
+            except Exception as exc:
+                log.warning("Could not set the still crop: %s", exc)
         cam.start()
-        if self._zoom > 1.0:
-            full = self._sensor_crop(cam)
-            if full is not None:
-                try:
-                    cam.set_controls({"ScalerCrop": crop_rect(full, self._zoom, *self._center)})
-                except Exception as exc:
-                    log.warning("Could not zoom the still capture: %s", exc)
         time.sleep(2)  # let AGC/AWB settle before capture
         cam.capture_file(str(path))
         cam.close()

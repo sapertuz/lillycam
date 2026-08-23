@@ -105,8 +105,12 @@ STREAM_QUALITY: int = _int("STREAM_QUALITY", _model_default("STREAM_QUALITY", 70
 # and silently throw away the wide angle. Set both to pin a specific mode.
 STREAM_RAW_WIDTH: int = _int("STREAM_RAW_WIDTH", 0)
 STREAM_RAW_HEIGHT: int = _int("STREAM_RAW_HEIGHT", 0)
-STILL_WIDTH: int = _int("STILL_WIDTH", 3280)
-STILL_HEIGHT: int = _int("STILL_HEIGHT", 2464)
+# 0 means "the sensor's full native resolution", which is also its full field of
+# view. Pinning a size here can silently cost the wide angle: 3280x2464 is 4:3
+# and the Camera Module 3's array is 16:9, so asking for it crops the sides off
+# every snapshot. Set both only if you want a specific output size.
+STILL_WIDTH: int = _int("STILL_WIDTH", 0)
+STILL_HEIGHT: int = _int("STILL_HEIGHT", 0)
 CAPTURE_DIR: Path = Path(_str("CAPTURE_DIR", str(Path.home() / "captures")))
 
 # --- Zoom ---

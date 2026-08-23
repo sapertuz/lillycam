@@ -146,3 +146,38 @@ def test_missing_crop_limits_do_not_crash():
     """Not every backend reports crop_limits; still pick something sane."""
     modes = [{"size": (640, 480)}, {"size": (1640, 1232)}]
     assert Camera.widest_sensor_mode(modes, (640, 480)) == (640, 480)
+
+
+# --- the sensor rectangle zoom depends on ---
+
+class _Props:
+    def __init__(self, props):
+        self.camera_properties = props
+
+
+def test_sensor_crop_prefers_scaler_crop_maximum():
+    cam = _Props({"ScalerCropMaximum": (0, 0, 4608, 2592), "PixelArraySize": (4608, 2592)})
+    assert Camera._sensor_crop(cam) == (0, 0, 4608, 2592)
+
+
+def test_sensor_crop_falls_back_to_the_pixel_array():
+    """ScalerCropMaximum reads (0,0,0,0) until the camera is configured.
+
+    Without a fallback, reading it a moment too early would leave _full_crop
+    as None and make every zoom request a silent no-op.
+    """
+    cam = _Props({"ScalerCropMaximum": (0, 0, 0, 0), "PixelArraySize": (4608, 2592)})
+    assert Camera._sensor_crop(cam) == (0, 0, 4608, 2592)
+
+
+def test_sensor_crop_gives_up_cleanly_when_nothing_is_known():
+    assert Camera._sensor_crop(_Props({})) is None
+
+
+def test_sensor_crop_survives_a_camera_that_raises():
+    class Boom:
+        @property
+        def camera_properties(self):
+            raise RuntimeError("no camera")
+
+    assert Camera._sensor_crop(Boom()) is None
