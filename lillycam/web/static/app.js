@@ -107,12 +107,14 @@ function stopStatusPolling() { clearInterval(statusTimer); statusTimer = null; }
 
 btnTake.addEventListener("click", () => claim(true));
 
-// Release control when the page really goes away so the slot frees immediately.
-// e.persisted means the page is going to the back/forward cache, which is what
-// happens when a phone backgrounds the app: keep the slot, we will be back.
+// Leaving the page. A real teardown frees the slot outright; going to the
+// back/forward cache (what a phone does when you close or switch away from the
+// app) only suspends it, which puts it on a short leash server-side. Either way
+// the camera stops shortly after you are gone, and coming back re-claims
+// silently if nobody else has taken it.
 window.addEventListener("pagehide", (e) => {
-  if (e.persisted) return;
-  if (haveControl && navigator.sendBeacon) navigator.sendBeacon("/session/release");
+  if (!haveControl || !navigator.sendBeacon) return;
+  navigator.sendBeacon(e.persisted ? "/session/suspend" : "/session/release");
 });
 
 // --- Camera wake / snooze ---
@@ -189,11 +191,18 @@ function scheduleReconnect() {
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    if (camOn && haveControl) detachStream();  // stop making the Pi encode for nobody
+    // Browsers freeze timers in a hidden tab, so we cannot keep beating. Say so
+    // explicitly rather than going silent: the Pi then releases the slot in
+    // seconds instead of waiting out the full timeout, which is what stops a
+    // closed app from leaving the camera running.
+    if (haveControl && navigator.sendBeacon) navigator.sendBeacon("/session/suspend");
+    stopHeartbeat();
+    detachStream();  // stop making the Pi encode for nobody
     return;
   }
   // Back on screen: re-check the slot immediately instead of waiting for the
-  // next beat, since the timer was probably frozen while we were away.
+  // next beat, since the timer was frozen while we were away.
+  startHeartbeat();
   if (haveControl) beat().then((ok) => { if (ok && camOn) attachStream(); });
   else claim(false);
 });
@@ -551,6 +560,7 @@ const zoomVal = document.getElementById("zoom-val");
 // zoomState is what the finger has asked for; shownState is what the Pi is
 // actually cropping right now. Over Tailscale those differ by a round trip, so
 // the gap is rendered as a CSS transform and the gesture feels immediate.
+let pan = null;  // the active drag, if any. Declared here: paintPreview reads it.
 const zoomState = { zoom: 1, max: 4, cx: 0.5, cy: 0.5 };
 const shownState = { zoom: 1, cx: 0.5, cy: 0.5 };
 let zoomInFlight = false;
@@ -564,20 +574,31 @@ function paintZoom() {
   paintPreview();
 }
 
-// Map the frame the Pi is sending onto the framing the finger has asked for.
-// Once the Pi catches up the two agree and the transform drops away, so any
-// error here self-corrects within one round trip.
+function setPreview(css) {
+  streamImg.style.transform = css;
+  detLayer.style.transform = css;  // keep the detection boxes glued to the image
+}
+
+// Map the frame the Pi is sending onto the framing the finger is asking for,
+// so a drag tracks the finger instead of the round trip.
+//
+// This runs ONLY while a finger is actually down. It used to run whenever the
+// two states differed, which meant a single failed /zoom request left
+// shownState stale and the transform welded on: the video ended up scaled into
+// a corner, or blown up past the edges and showing black, with no way back
+// short of a reload. Outside a drag we now always show the Pi's frame exactly
+// as it arrives, so there is no state that can strand it.
 function paintPreview() {
-  const k = zoomState.zoom / shownState.zoom;
+  if (!pan) { setPreview(""); return; }
+  // Belt and braces: even mid-drag, never let a stale state scale the frame
+  // to a dot or past the point where the content leaves the box.
+  const k = clamp(zoomState.zoom / shownState.zoom, 0.5, 2);
   // Where the wanted center sits inside the frame currently being sent, 0-1.
   const px = 0.5 + (zoomState.cx - shownState.cx) * shownState.zoom;
   const py = 0.5 + (zoomState.cy - shownState.cy) * shownState.zoom;
-  const settled = Math.abs(k - 1) < 0.005 && Math.abs(px - 0.5) < 0.002 && Math.abs(py - 0.5) < 0.002;
-  const css = settled
-    ? ""
-    : `scale(${k.toFixed(4)}) translate(${((0.5 - px) * 100).toFixed(3)}%, ${((0.5 - py) * 100).toFixed(3)}%)`;
-  streamImg.style.transform = css;
-  detLayer.style.transform = css;  // keep the detection boxes glued to the image
+  setPreview(
+    `scale(${k.toFixed(4)}) translate(${((0.5 - px) * 100).toFixed(3)}%, ${((0.5 - py) * 100).toFixed(3)}%)`,
+  );
 }
 
 function applyZoomResponse(d) {
@@ -595,7 +616,17 @@ function applyZoomResponse(d) {
 }
 
 async function syncZoom() {
-  try { applyZoomResponse(await (await fetch("/zoom")).json()); } catch { paintZoom(); }
+  try {
+    const d = await (await fetch("/zoom")).json();
+    applyZoomResponse(d);
+    if (!pan) {  // the Pi is the truth; take its framing wholesale
+      zoomState.zoom = shownState.zoom;
+      zoomState.cx = shownState.cx;
+      zoomState.cy = shownState.cy;
+      zoomDirty = false;
+    }
+  } catch { /* keep what we have */ }
+  paintZoom();
 }
 
 // Update what the UI shows without touching the network. Dragging is smooth
@@ -624,7 +655,10 @@ async function flushZoom() {
       body: JSON.stringify(sent),
     });
     if (res.ok) applyZoomResponse(await res.json());
-  } catch { /* the next gesture retries */ }
+    else await syncZoom();  // refused (423, 503): get back in step with the Pi
+  } catch {
+    await syncZoom();       // network blip: same, never drift silently
+  }
   zoomInFlight = false;
   if (zoomDirty) { zoomDirty = false; flushZoom(); }
 }
@@ -679,7 +713,6 @@ streamImg.addEventListener("dblclick", (e) => {
 // crop change, which over the VPN felt like wading. Zoom is the +/- pill and a
 // double-tap, both single requests; panning is a drag, which moves the local
 // preview only and tells the Pi once when you let go.
-let pan = null;
 
 streamImg.addEventListener("touchstart", (e) => {
   if (e.touches.length === 1 && zoomState.zoom > 1.001) {

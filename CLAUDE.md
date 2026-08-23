@@ -111,11 +111,24 @@ Summary by subsystem:
   in-app viewer with a back button. Same reasoning behind the CSS full-screen mode: iOS Safari
   will not take a non-video element fullscreen, so the Fullscreen API is a bonus, not the
   mechanism.
-- **Control must not be lost mid-session**: `CONTROL_TIMEOUT` is 90s (was 15s, which a sleeping
-  phone tab or a slow cellular moment blew through). A 423 on the heartbeat is not treated as a
-  takeover: the client silently re-claims first and only shows the lock screen if someone else
-  really holds the slot. `pagehide` releases only when `e.persisted` is false, since iOS fires it
-  on app switch and releasing there hands the slot away (and powers the camera down) mid-use.
+- **A local preview may only exist while a finger is down** (learned the hard way): the drag
+  preview renders the gap between what the UI wants and what the Pi is cropping as a CSS
+  transform. Computing that whenever the two differ was a trap: one failed `/zoom` (a 423 after
+  losing control, a network blip) left `shownState` stale and the transform welded on, so the
+  video ended up scaled into a corner or blown past the edges showing black, with the zoom label
+  still reading correctly and no way back but a reload. `paintPreview()` now returns early unless
+  a drag is active, the scale is clamped to 0.5-2 even then, and any failed or refused zoom
+  request calls `syncZoom()` to take the Pi's framing wholesale. The rule: if a computed visual
+  offset can outlive the thing that justified it, it will.
+- **Control must not be lost mid-session, and must not outlive the app**: two timeouts, because
+  "gone quiet" and "gone" differ. An active holder gets `CONTROL_TIMEOUT` (90s). A client whose
+  page is hidden or closing says so via `POST /session/suspend` (sendBeacon) and is then held to
+  `CONTROL_SUSPEND_TIMEOUT` (12s), because browsers freeze timers in a hidden tab so it *cannot*
+  beat. That is what lets a closed app power the camera down promptly while a client on a slow
+  connection keeps its slot. Any heartbeat or claim clears the suspension. `pagehide` sends
+  release on a real teardown and suspend when going to the bfcache.
+- A 423 on the heartbeat is never treated as a takeover: the client silently re-claims first and
+  only shows the lock screen if someone else really holds the slot.
 - **Stream settings are runtime, not boot-time**: resolution, fps and quality are the knobs worth
   reaching for over a phone connection, so `lillycam/settings.py` holds them live and the web UI
   changes them via per-model presets. Applying one restarts the stream (about a second of black)

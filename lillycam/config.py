@@ -151,6 +151,12 @@ TAILSCALE_KEY: str | None = _str("TAILSCALE_KEY", "") or None
 # tight: a phone that sleeps the tab, a lift, or a slow cellular moment all
 # stall the beat for longer than that and cost you control mid-session.
 CONTROL_TIMEOUT: float = _float("CONTROL_TIMEOUT", 90.0)
+# Once the browser says its tab is hidden (app closed, switched away, screen
+# off) it stops beating, so waiting the full timeout would leave the camera
+# streaming to nobody. A hidden holder is released on this much shorter leash.
+# Short enough that closing the app powers the camera down promptly, long
+# enough that flicking to another app and back does not interrupt you.
+CONTROL_SUSPEND_TIMEOUT: float = _float("CONTROL_SUSPEND_TIMEOUT", 12.0)
 CAMERA_OFF_ON_IDLE: bool = _bool("CAMERA_OFF_ON_IDLE", True)  # turn the camera off when the last controller leaves
 
 # --- OLED ---

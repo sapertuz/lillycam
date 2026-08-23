@@ -60,6 +60,15 @@ def session_release():
     return jsonify(ok=True)
 
 
+@bp.route("/session/suspend", methods=["POST"])
+def session_suspend():
+    """The page is hidden or closing; put this hold on the short leash.
+
+    Sent via sendBeacon, which cannot read a reply, so the answer is advisory.
+    """
+    return jsonify(ok=lock.suspend(session.get("token")))
+
+
 @bp.route("/session/status")
 def session_status():
     """Report whether control is held, and whether by this device."""

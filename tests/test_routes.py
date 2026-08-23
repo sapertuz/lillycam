@@ -426,3 +426,15 @@ def test_the_camera_chirp_follows_the_switch(client, settings_dir):
     with patch("lillycam.audio.chirp_async") as chirp:
         c.post("/camera/on")
         chirp.assert_called_once()
+
+
+def test_suspend_puts_the_hold_on_the_short_leash(client):
+    """The beacon the page sends as it closes must reach the lock."""
+    c, *_ = client
+    assert c.post("/session/suspend").get_json() == {"ok": True}
+
+
+def test_suspend_from_a_non_holder_is_ignored(client):
+    c, *_ = client
+    other = c.application.test_client()
+    assert other.post("/session/suspend").get_json() == {"ok": False}

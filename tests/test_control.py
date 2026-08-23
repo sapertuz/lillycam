@@ -1,6 +1,9 @@
 """Tests for the single-connection control lock (ControlLock)."""
 
+import threading
 import time
+
+import pytest
 
 from lillycam import config
 from lillycam.control import ControlLock
@@ -70,3 +73,79 @@ def test_on_release_not_fired_on_takeover():
     lk.claim("b", force=True)  # still a holder afterwards, so no release
     time.sleep(0.05)
     assert calls == []
+
+
+# --- suspend: telling the Pi the tab went away ---
+
+@pytest.fixture()
+def lk(monkeypatch):
+    """A lock whose suspend leash is short enough to wait out in a test."""
+    monkeypatch.setattr(config, "CONTROL_TIMEOUT", 60.0)
+    monkeypatch.setattr(config, "CONTROL_SUSPEND_TIMEOUT", 0.15)
+    return ControlLock()
+
+
+def test_a_suspended_holder_is_released_quickly(lk):
+    """Closing the app must free the slot in seconds, not the full timeout.
+
+    Otherwise the camera keeps streaming to a browser that is not there.
+    """
+    lk.claim("phone")
+    assert lk.in_use()
+    lk.suspend("phone")
+    time.sleep(0.25)
+    assert lk.in_use() is False
+
+
+def test_an_active_holder_survives_the_short_leash(lk):
+    """A holder that never said it was hidden keeps the long timeout."""
+    lk.claim("phone")
+    time.sleep(0.25)
+    assert lk.in_use() is True
+
+
+def test_coming_back_before_the_leash_runs_out_keeps_control(lk):
+    """Flicking to another app and straight back must not interrupt you."""
+    lk.claim("phone")
+    lk.suspend("phone")
+    assert lk.heartbeat("phone") is True   # back on screen in time
+    time.sleep(0.25)
+    assert lk.is_holder("phone") is True   # and back on the long timeout
+
+
+def test_claiming_clears_a_suspension(lk):
+    lk.claim("phone")
+    lk.suspend("phone")
+    assert lk.claim("phone") is True
+    time.sleep(0.25)
+    assert lk.is_holder("phone") is True
+
+
+def test_only_the_holder_can_suspend(lk):
+    """A stale token must not be able to shorten someone else's leash."""
+    lk.claim("phone")
+    assert lk.suspend("laptop") is False
+    assert lk.suspend(None) is False
+    time.sleep(0.25)
+    assert lk.is_holder("phone") is True
+
+
+def test_suspend_expiry_fires_the_release_hook(lk):
+    """The hook is what turns the camera off, so it must fire on this path too."""
+    fired = threading.Event()
+    lk.set_on_release(fired.set)
+    lk.claim("phone")
+    lk.suspend("phone")
+    time.sleep(0.25)
+    lk.in_use()  # observing expiry is what fires the hook
+    assert fired.wait(timeout=2.0)
+
+
+def test_a_fresh_holder_after_a_suspended_one_gets_the_long_timeout(lk):
+    """The suspended flag must not leak onto whoever claims next."""
+    lk.claim("phone")
+    lk.suspend("phone")
+    time.sleep(0.25)
+    assert lk.claim("laptop") is True
+    time.sleep(0.25)
+    assert lk.is_holder("laptop") is True
