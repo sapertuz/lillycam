@@ -189,8 +189,10 @@ Two things it needs:
 
 `VISION_WIDE_EVERY` (default 10) makes every tenth tick look at the whole frame
 instead of a tile, so a cat close to the camera is still found promptly.
-`VISION_ZONE` trims the sweep to where she can actually be: cutting out ceiling
-and walls shortens every pass proportionally.
+`VISION_ZONE` trims the sweep to where she can actually be. Tile size is fixed
+by `VISION_TILES` across the whole frame, so a smaller zone means fewer tiles
+rather than smaller ones, and every pass gets proportionally shorter: the bottom
+60% of a 9x9 sweep is 54 tiles instead of 81, 18 seconds instead of 27.
 
 ```ini
 VISION_ZONE=0,0.4,1,0.6   # x, y, width, height as fractions: the bottom 60%

@@ -16,6 +16,7 @@ The model is not vendored in this repo. Point VISION_MODEL at a downloaded
 
 import importlib
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -141,20 +142,25 @@ def tile_boxes(width: int, height: int, tiles: int, overlap: float,
                zone: tuple[float, float, float, float]) -> list[tuple[int, int, int, int]]:
     """The sweep's tile rectangles in pixels, left to right, top to bottom.
 
-    `tiles` is the grid dimension, so the list is `tiles * tiles` long. Each
-    rectangle is grown by `overlap` on every side and clipped to the zone, so a
-    cat sitting on a seam is whole in at least one tile. `zone` is
-    (x, y, w, h) in fractions of the frame: everything outside it is never
-    looked at, which is how you keep the sweep short.
+    `tiles` is the grid dimension across the *whole frame*, which fixes the tile
+    size. A `zone` smaller than the frame therefore yields proportionally fewer
+    tiles rather than smaller ones: tile size is what decides whether a cat is
+    detected at all, so it must not change, and trimming the zone is how you
+    shorten a pass. `zone` is (x, y, w, h) in fractions of the frame.
+
+    Each rectangle is grown by `overlap` on every side, clipped to the zone, so
+    a cat sitting on a seam is whole in at least one tile.
     """
     zx, zy, zw, zh = zone
     x0, y0 = zx * width, zy * height
     zone_w, zone_h = zw * width, zh * height
-    step_x, step_y = zone_w / tiles, zone_h / tiles
+    cols = max(1, math.ceil(zw * tiles))
+    rows = max(1, math.ceil(zh * tiles))
+    step_x, step_y = zone_w / cols, zone_h / rows
     pad_x, pad_y = step_x * overlap, step_y * overlap
     boxes = []
-    for row in range(tiles):
-        for col in range(tiles):
+    for row in range(rows):
+        for col in range(cols):
             left = max(x0, x0 + col * step_x - pad_x)
             top = max(y0, y0 + row * step_y - pad_y)
             right = min(x0 + zone_w, x0 + (col + 1) * step_x + pad_x)
@@ -272,6 +278,8 @@ class Detector:
         self._frame_at = 0.0
         self._tiles = max(0, config.VISION_TILES)
         self._zone = config.vision_zone()
+        self._boxes: list[tuple[int, int, int, int]] = []
+        self._boxes_size: tuple[int, int] | None = None
         self._last_hit = 0.0
         self._last_notify = 0.0
         self._last_infer_ms = 0.0
@@ -304,11 +312,13 @@ class Detector:
         self._thread = threading.Thread(target=self._run, name="vision", daemon=True)
         self._thread.start()
         if self._tiles:
-            boxes = self._tiles * self._tiles
+            zx, zy, zw, zh = self._zone
+            n = max(1, math.ceil(zw * self._tiles)) * max(1, math.ceil(zh * self._tiles))
+            zone_txt = "" if (zw, zh) == (1.0, 1.0) else " over %.0f%% of the frame" % (zw * zh * 100)
             log.info(
-                "Vision started: %s, %dx%d tile sweep at %.1f/s (%.0fs per pass), looking for %s",
-                config.VISION_MODEL.name, self._tiles, self._tiles, config.VISION_FPS,
-                boxes / max(0.1, config.VISION_FPS),
+                "Vision started: %s, %d tiles at %.1f/s (%.0fs per pass)%s, looking for %s",
+                config.VISION_MODEL.name, n, config.VISION_FPS,
+                n / max(0.1, config.VISION_FPS), zone_txt,
                 ", ".join(sorted(self._wanted)) or "anything",
             )
             from lillycam.settings import stream
@@ -463,6 +473,15 @@ class Detector:
             self._frame, self._frame_at = frame, now
         return self._frame
 
+    def _boxes_for(self, width: int, height: int) -> list[tuple[int, int, int, int]]:
+        """The tile list for this frame size, built once and reused."""
+        if self._boxes_size != (width, height):
+            self._boxes = tile_boxes(
+                width, height, self._tiles, config.VISION_TILE_OVERLAP, self._zone
+            )
+            self._boxes_size = (width, height)
+        return self._boxes
+
     def _next_crop(self, width: int, height: int) -> tuple[int, int, int, int]:
         """The region to inspect this tick, walking the sweep."""
         if not self._tiles:
@@ -472,7 +491,7 @@ class Detector:
         # close to the camera is found without waiting for the sweep.
         if config.VISION_WIDE_EVERY and self._ticks % config.VISION_WIDE_EVERY == 0:
             return zone_box(width, height, self._zone)
-        boxes = tile_boxes(width, height, self._tiles, config.VISION_TILE_OVERLAP, self._zone)
+        boxes = self._boxes_for(width, height)
         crop = boxes[self._sweep % len(boxes)]
         self._sweep = (self._sweep + 1) % len(boxes)
         return crop

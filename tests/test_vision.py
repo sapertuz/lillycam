@@ -434,12 +434,35 @@ def test_tiles_stay_inside_the_frame():
 
 
 def test_a_zone_keeps_the_sweep_inside_it():
-    """Trimming out ceiling and walls is what keeps a sweep short."""
     from lillycam.vision import tile_boxes
 
     zone = (0.0, 0.5, 1.0, 0.5)   # bottom half only
     for _, y0, _, y1 in tile_boxes(1920, 1080, 4, 0.25, zone):
         assert y0 >= 540 and y1 <= 1080
+
+
+def test_a_zone_yields_fewer_tiles_not_smaller_ones():
+    """Tile size decides whether she is detected, so it must not change.
+
+    Trimming the zone has to shorten the pass instead, which is the entire
+    reason to set one.
+    """
+    from lillycam.vision import tile_boxes
+
+    full = tile_boxes(1920, 1080, 10, 0.0, (0, 0, 1, 1))
+    half = tile_boxes(1920, 1080, 10, 0.0, (0, 0.5, 1, 0.5))
+    assert len(half) == len(full) // 2          # half the area, half the work
+    fw, fh = full[0][2] - full[0][0], full[0][3] - full[0][1]
+    hw, hh = half[0][2] - half[0][0], half[0][3] - half[0][1]
+    assert (hw, hh) == (fw, fh)                 # same size tiles
+
+
+def test_the_bottom_60_percent_zone_shortens_a_9x9_pass():
+    """The configuration actually in use: 81 tiles becomes 54."""
+    from lillycam.vision import tile_boxes
+
+    assert len(tile_boxes(1920, 1080, 9, 0.25, (0, 0, 1, 1))) == 81
+    assert len(tile_boxes(1920, 1080, 9, 0.25, (0, 0.4, 1, 0.6))) == 54
 
 
 def test_zone_box_is_the_whole_zone():
