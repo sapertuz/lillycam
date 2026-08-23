@@ -64,6 +64,33 @@ def test_coco_labels_put_cat_where_the_models_expect_it():
     assert vision.COCO_90_LABELS[16] == "cat"
 
 
+def test_a_leading_placeholder_is_dropped(tmp_path):
+    """The stock labelmap is indexed by COCO id; the model emits 0-based classes.
+
+    Keeping the "???" at line 0 shifts every label by one, which reads every
+    cat as a dog. Verified against the model itself: it emits class 26, which
+    is a real class only once the placeholder is gone.
+    """
+    f = tmp_path / "labelmap.txt"
+    f.write_text("???\nperson\nbicycle\n")
+    labels = vision.load_labels(f)
+    assert labels[0] == "person"
+
+
+def test_the_shipped_labelmap_agrees_with_the_built_in_list(tmp_path):
+    """docs/vision.md sends people to a labelmap that must line up with ours."""
+    f = tmp_path / "labelmap.txt"
+    f.write_text("???\n" + "\n".join(vision.COCO_90_LABELS) + "\n")
+    assert vision.load_labels(f)[16] == "cat"
+
+
+def test_a_placeholder_elsewhere_is_kept(tmp_path):
+    """Only the leading one is an indexing artefact; the gaps are real."""
+    f = tmp_path / "labelmap.txt"
+    f.write_text("person\n???\nbicycle\n")
+    assert vision.load_labels(f) == ["person", "???", "bicycle"]
+
+
 def test_detection_center_is_the_middle_of_the_box():
     det = Detection(label="cat", score=0.9, box=(0.2, 0.4, 0.4, 0.2))
     assert det.cx == pytest.approx(0.4)

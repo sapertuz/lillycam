@@ -99,7 +99,15 @@ def resize_nn(img: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
 
 
 def load_labels(path: str | Path) -> list[str]:
-    """Read a labels file, tolerating the "0  person" indexed format."""
+    """Read a labels file, tolerating the "0  person" indexed format.
+
+    A leading "???" is dropped. The labelmap shipped with the stock COCO SSD
+    MobileNet models is indexed by true COCO category id, where 0 is unused, but
+    the model's postprocess op emits 0-based class indices instead. Keeping the
+    placeholder would put every label one place out (every cat read as a dog).
+    Confirmed on the model itself: it emits class 26, which is "backpack" once
+    the placeholder is dropped and an unused slot if it is kept.
+    """
     labels = []
     for line in Path(path).read_text().splitlines():
         line = line.strip()
@@ -107,6 +115,8 @@ def load_labels(path: str | Path) -> list[str]:
             continue
         parts = line.split(maxsplit=1)
         labels.append(parts[1] if len(parts) == 2 and parts[0].isdigit() else line)
+    if labels and labels[0] == "???":
+        labels.pop(0)
     return labels
 
 

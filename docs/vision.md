@@ -31,8 +31,14 @@ source .venv/bin/activate
 pip install ai-edge-litert
 ```
 
-`tflite-runtime` and a full `tensorflow` install work too. `lillycam/vision.py`
-takes whichever it finds first, so you only need one.
+`tflite-runtime` and a full `tensorflow` install work too, and
+`lillycam/vision.py` takes whichever it finds first, so you only need one. On
+64-bit Trixie (Python 3.13) `ai-edge-litert` is the one to use: there is no
+`tflite-runtime` wheel for 3.13, and `tensorflow` is far too heavy for 512MB.
+
+It pulls in `protobuf`, `ml_dtypes` and `flatbuffers`, about 15MB in total, and
+takes numpy from the system packages rather than replacing it, so the apt numpy
+that picamera2 is built against is left alone.
 
 ### 2. A detection model
 
@@ -51,6 +57,12 @@ mv detect.tflite ~/.lillycam/models/detect.tflite
 That archive also contains a `labelmap.txt`. You can point `VISION_LABELS` at
 it, or leave the setting empty: LillyCam falls back to a built-in COCO-90 list
 that matches these models.
+
+That file starts with a `???` placeholder, because it is indexed by true COCO
+category id (where 0 is unused) while the model's postprocess op emits 0-based
+class indices. LillyCam drops the placeholder on load. Without that every label
+would sit one place out, which reads every cat as a dog. If you bring your own
+labels file and everything comes back named as its neighbour, this is why.
 
 ### 3. Turn it on
 
@@ -76,7 +88,10 @@ detection plus the inference time per frame. Two things to look at:
 
 - **Inference time.** If it is longer than `1 / VISION_FPS` seconds, lower
   `VISION_FPS`; the detector will otherwise run back to back and starve the
-  encoder.
+  encoder. For reference, a Pi Zero 2 W with a Camera Module 3 runs this model
+  in about 180ms while also encoding a 1280x720 @ 30fps stream, which fits the
+  333ms budget at the default `VISION_FPS=3` with room to spare (roughly 65%
+  of one core, board at 56C).
 - **Detections.** Nothing at all usually means the model is fine but the
   threshold is too high, or the camera is too far away. Run with `--all` to see
   every class the model reports and confirm it is working at all.
@@ -84,6 +99,14 @@ detection plus the inference time per frame. Two things to look at:
 ```bash
 python examples/test_vision.py --seconds 30 --all --threshold 0.3
 ```
+
+**Testing without a cooperative cat.** Hold a photo of a cat on a phone or
+tablet screen in front of the camera. The model detects a pictured cat as
+readily as a real one. Fill a decent part of the frame, avoid glare, and if
+nothing fires drop `VISION_THRESHOLD` to about 0.35. Running with `--all` is
+the quickest way to confirm the whole pipeline is alive: pointed at a room it
+should report furniture and people, and a coherent list is proof the frame
+conversion and the labels are both right.
 
 ## Tuning
 
