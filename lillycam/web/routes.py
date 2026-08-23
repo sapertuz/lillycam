@@ -195,6 +195,46 @@ def serve_capture(filename):
     return send_from_directory(config.CAPTURE_DIR, filename)
 
 
+# --- Stream settings ---
+
+@bp.route("/stream/settings")
+def stream_settings_state():
+    """Current stream settings plus the presets this model offers."""
+    from lillycam.settings import stream
+
+    return jsonify(**stream.as_dict(), presets=stream.presets())
+
+
+@bp.route("/stream/settings", methods=["POST"])
+def set_stream_settings():
+    """Change resolution, frame rate or quality while watching.
+
+    JSON body: {"preset": "balanced"} or any of width/height/fps/quality,
+    or {"reset": true} to go back to the configured defaults. The stream is
+    restarted so the change takes effect; `restarted` tells the client to
+    re-attach rather than wait for its stall watchdog.
+    """
+    if not _has_control():
+        return _locked_response()
+    from lillycam.settings import stream
+
+    data = request.get_json(silent=True) or {}
+    try:
+        if data.get("reset"):
+            applied = stream.reset()
+        else:
+            applied = stream.apply(
+                preset=data.get("preset"),
+                **{k: data[k] for k in ("width", "height", "fps", "quality") if k in data},
+            )
+    except (ValueError, TypeError) as exc:
+        return jsonify(error=str(exc)), 400
+
+    cam = current_app.camera
+    restarted = bool(cam.restart()) if cam is not None else False
+    return jsonify(**applied, presets=stream.presets(), restarted=restarted)
+
+
 # --- Zoom ---
 
 @bp.route("/zoom")

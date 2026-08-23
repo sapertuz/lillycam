@@ -80,8 +80,10 @@ def main() -> None:
             log.warning("Servo not available: %s", exc)
             servo = None
 
-        # Cat recognition is opt-in and entirely optional: no model, no TFLite
-        # runtime, or no camera just means the web UI shows no overlay.
+        # Cat recognition is a pro-only feature, and optional even there: no
+        # model, no TFLite runtime, or no camera just means no overlay.
+        if config.VISION_REFUSED:
+            log.warning("%s. Cat recognition stays off.", config.VISION_REFUSED)
         if config.VISION_ENABLED:
             from lillycam.vision import Detector, ServoTracker
 

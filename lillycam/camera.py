@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from lillycam import config
+from lillycam.settings import stream as stream_settings
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +48,18 @@ def crop_rect(full: Rect, zoom: float, cx: float, cy: float) -> Rect:
     x = max(fx, min(fx + fw - w, x))
     y = max(fy, min(fy + fh - h, y))
     return (x, y, w, h)
+
+
+def clamp_center(zoom: float, c: float) -> float:
+    """Clamp a crop center to what the sensor can actually deliver at `zoom`.
+
+    `crop_rect` slides a crop that would fall off the sensor back inside it, so
+    a center nearer an edge than half the crop width is unreachable. Reporting
+    the requested value instead of the achieved one would leave the web UI
+    anchoring gestures on a framing that does not exist.
+    """
+    half = 0.5 / max(1.0, zoom)
+    return max(half, min(1.0 - half, c))
 
 
 class Camera:
@@ -96,16 +109,16 @@ class Camera:
             self._lores_size = self._actual_lores_size(self._cam)
             self._output = _StreamOutput()
             self._encoder = MJPEGEncoder()
-            self._cam.options["quality"] = config.STREAM_QUALITY
+            self._cam.options["quality"] = stream_settings.quality
             self._cam.start_recording(self._encoder, FileOutput(self._output))
             self._streaming = True
             self._apply_zoom()  # re-arm the crop the user had before a stop/start
             log.info(
                 "Stream started: %dx%d @ %dfps q=%d%s",
-                config.STREAM_WIDTH,
-                config.STREAM_HEIGHT,
-                config.STREAM_FPS,
-                config.STREAM_QUALITY,
+                stream_settings.width,
+                stream_settings.height,
+                stream_settings.fps,
+                stream_settings.quality,
                 " (+lores for vision)" if self._want_lores else "",
             )
 
@@ -116,12 +129,17 @@ class Camera:
         view to zoom into. Sensors differ (IMX219 vs IMX708), so a rejected mode
         falls back to letting picamera2 pick one.
         """
-        main = {"size": (config.STREAM_WIDTH, config.STREAM_HEIGHT)}
-        controls = {"FrameRate": config.STREAM_FPS}
+        main = {"size": (stream_settings.width, stream_settings.height)}
+        controls = {"FrameRate": stream_settings.fps}
         lores = None
         if self._want_lores:
+            # The detector stream cannot be larger than the main one, which the
+            # Sharp preset makes easy to forget.
             lores = {
-                "size": (config.VISION_LORES_WIDTH, config.VISION_LORES_HEIGHT),
+                "size": (
+                    min(config.VISION_LORES_WIDTH, stream_settings.width),
+                    min(config.VISION_LORES_HEIGHT, stream_settings.height),
+                ),
                 "format": "YUV420",
             }
         raw = {"size": (config.STREAM_RAW_WIDTH, config.STREAM_RAW_HEIGHT)}
@@ -188,6 +206,12 @@ class Camera:
                 self._center = (self._center[0], max(0.0, min(1.0, float(cy))))
             if self._zoom <= 1.0:
                 self._center = (0.5, 0.5)  # no room to pan at full field of view
+            else:
+                # Report the framing actually achieved, not the one asked for.
+                self._center = (
+                    clamp_center(self._zoom, self._center[0]),
+                    clamp_center(self._zoom, self._center[1]),
+                )
             self._apply_zoom()
             return self._zoom
 
@@ -216,6 +240,20 @@ class Camera:
             self._encoder = None
             self._lores_size = None
             log.info("Stream stopped")
+
+    def restart(self) -> bool:
+        """Re-open the stream so new settings take effect. No-op when off.
+
+        Returns True if the stream was actually restarted, so the caller can
+        tell the client to re-attach instead of waiting for its own watchdog.
+        """
+        with self._lock:
+            if not self._streaming:
+                return False
+            log.info("Restarting stream for new settings")
+            self.stop_stream()
+            self.start_stream()
+            return True
 
     def get_frame(self, last_seq: int = 0, timeout: float = 1.0) -> tuple[int, bytes]:
         """Wait for a frame newer than `last_seq` and return `(seq, jpeg)`.

@@ -67,8 +67,28 @@ Summary by subsystem:
 
 ## Architecture Decisions
 
-- **MJPEG over H.264**: 640×480 @ 15fps MJPEG via picamera2/Flask. H.264 was ruled out because
-  the extra complexity isn't justified for local/Tailscale use. CPU load is ~40-44%.
+- **MJPEG over H.264** (settled, do not re-litigate): 640×480 @ 15fps MJPEG via picamera2/Flask.
+  CPU load is ~40-44%. Note both codecs are hardware-encoded on the Pi (the BCM2835/2837 have a
+  JPEG block and an H.264 block), so encode cost is not the deciding factor. H.264 wins clearly
+  on bandwidth (5-10x on a mostly static scene) and loses on everything else that matters here:
+  an `<img>` paints MJPEG with no player and no muxer, latency is effectively zero (HLS is
+  2-10s, fMP4/MSE 0.5-1s), MSE is the weak spot in the iOS PWA, and every MJPEG frame is a
+  keyframe so a dropped connection recovers instantly instead of waiting for an IDR. WebRTC is
+  the only option that beats MJPEG outright and it is explicitly out of scope (issue #3).
+  Bandwidth is the one real cost, and the answer to that is the adjustable-quality UI, not a
+  codec change. H.264 **is** the right choice for the event-clip recording on the roadmap:
+  that is a file, not a live stream, so `<video>` plays it with no extra machinery.
+- **Stream settings are runtime, not boot-time**: resolution, fps and quality are the knobs worth
+  reaching for over a phone connection, so `lillycam/settings.py` holds them live and the web UI
+  changes them via per-model presets. Applying one restarts the stream (about a second of black)
+  rather than the service. Precedence: a choice saved from the app (`STATE_DIR/stream.json`) >
+  `.env` > model default. The camera reads `settings.stream`, never `config.STREAM_*` directly.
+- **Cat recognition is pro-only, enforced not just defaulted**: `config.VISION_ENABLED` is
+  `VISION_ENABLED and IS_PRO`, and `VISION_REFUSED` carries the reason so startup logs it out
+  loud. The Zero W has one core and the MJPEG encoder needs it. `VISION_TRACK` is gated the same
+  way since it has nothing to follow without the detector. The web UI hides the overlay and the
+  Follow Lilly toggle when `/vision/state` reports `enabled: false`, so a standard build looks
+  intentional rather than broken.
 - **Half-duplex audio**: the Zero W can't handle full-duplex mic+speaker simultaneously.
   Walkie-talkie (push-to-talk) style.
 - **OLED shows an animated cat face**: a Popcat-style cat occupies the left third (sleeps when
@@ -100,19 +120,22 @@ Summary by subsystem:
 - **Digital zoom via ScalerCrop**: zoom crops the sensor readout (up to `ZOOM_MAX`, default 4x)
   rather than scaling in the browser, so a zoomed frame keeps its full pixel budget on the
   cropped area. `camera.crop_rect()` is a pure function (sensor rect + factor + center -> crop
-  rect) so it is unit-testable without hardware. The stream config asks for a wide raw sensor
+  rect) so it is unit-testable without hardware. `camera.clamp_center()` reports the framing the
+  sensor actually delivered rather than the one requested: the web UI anchors pinch gestures on
+  that value, so returning an unreachable center makes the image slide out from under the finger
+  near an edge. Touch handling is anchored (the spot between your fingers stays put) with a CSS
+  transform previewing the change locally, because a Tailscale round trip is visible on a pinch. The stream config asks for a wide raw sensor
   mode (`STREAM_RAW_*`, per model) to leave room to crop, and falls back to picamera2's choice
   if the sensor rejects it. The crop survives a stream stop/start and is applied to stills too.
 - **Frame sequencing on the MJPEG stream**: `_StreamOutput` numbers each frame and
   `get_frame(last_seq)` returns `(seq, jpeg)`, so `/stream` never re-sends a frame the client
   already has (which read as stutter). `stop_stream()` wakes every waiter so generators exit
   promptly instead of hanging for the condition timeout.
-- **Cat recognition is opt-in and a passenger**: `lillycam/vision.py` runs a quantized SSD
-  MobileNet TFLite model on a separate small `lores` ISP stream (never on decoded JPEGs) in a
-  background thread at `VISION_FPS`. Off by default: on the single-core standard build the MJPEG
-  encoder needs the CPU. The model is not vendored (see `docs/vision.md`); the TFLite runtime is
-  resolved from ai-edge-litert, tflite-runtime, or tensorflow, whichever is present. A missing
-  model or runtime logs a warning and the service runs without vision.
+- **Cat recognition is a passenger**: `lillycam/vision.py` runs a quantized SSD MobileNet TFLite
+  model on a separate small `lores` ISP stream (never on decoded JPEGs) in a background thread at
+  `VISION_FPS`. The model is not vendored (see `docs/vision.md`); the TFLite runtime is resolved
+  from ai-edge-litert, tflite-runtime, or tensorflow, whichever is present. A missing model or
+  runtime logs a warning and the service runs without vision.
 - **Servo auto-tracking**: `vision.ServoTracker` is proportional control with a deadband, a
   per-correction degree cap, and a rate limit. It only moves while the camera is on AND the
   control lock is held, so LillyCam never pans the base with nobody watching.
@@ -177,7 +200,8 @@ lillycam/
 │   ├── stepper.py                 # stepper motor control (dispense treats)
 │   ├── servo.py                   # servo control (base rotation)
 │   ├── audio.py                   # mic recording + speaker playback (half-duplex)
-│   ├── vision.py                  # cat recognition (TFLite) + servo auto-tracking
+│   ├── vision.py                  # cat recognition (TFLite) + servo auto-tracking (pro only)
+│   ├── settings.py                # runtime stream settings (presets, persistence)
 │   ├── display.py                 # SSD1306 OLED status display
 │   ├── pins.py                    # GPIO pin assignments (single source of truth)
 │   └── config.py                  # loads .env / defaults
@@ -195,6 +219,7 @@ lillycam/
     ├── test_config.py
     ├── test_stepper_logic.py      # step sequencing logic, not hardware
     ├── test_camera_zoom.py        # ScalerCrop maths, no camera
+    ├── test_settings.py           # stream presets, validation, persistence
     ├── test_vision.py             # detection filtering, presence, tracking maths
     └── test_routes.py             # Flask test client
 ```

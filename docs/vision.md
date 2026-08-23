@@ -3,10 +3,13 @@
 LillyCam can run a small object detector on the live feed and use it to draw a
 box around Lilly, alert you when she shows up, and pan the base to follow her.
 
-It is off by default. On the standard build (Pi Zero W, single core) the MJPEG
-encoder already owns the CPU, so this is really a Pro feature. Everything below
-works on either board, but expect roughly 1 inference/second on a Zero W against
-3/second on a Zero 2 W.
+**This is a Pro-only feature.** It needs `LILLYCAM_MODEL=pro` (Pi Zero 2 W). On
+the standard build the Zero W has one core and the MJPEG encoder needs it, so
+setting `VISION_ENABLED=true` there is refused: LillyCam logs why at startup and
+carries on without it. The web UI hides the overlay and the Follow Lilly toggle
+on any board where the detector is not running, so nothing looks broken.
+
+Even on the Pro it is off by default. Expect roughly 3 inferences/second.
 
 ## What you get
 
@@ -54,6 +57,7 @@ that matches these models.
 In `.env`:
 
 ```ini
+LILLYCAM_MODEL=pro
 VISION_ENABLED=true
 VISION_MODEL=/home/admin/.lillycam/models/detect.tflite
 VISION_CLASSES=cat
@@ -111,6 +115,8 @@ is ignored, and what is left becomes a correction of at most
 
 ## Notes and limits
 
+- Pro only, by design. The Zero W is not slow at this so much as it has one
+  core and a live stream to encode.
 - 512MB of RAM and no ML accelerator: only small quantized models fit. A
   MobileNet SSD is about the ceiling.
 - The detector reads a separate small `lores` stream from the ISP, not the JPEG

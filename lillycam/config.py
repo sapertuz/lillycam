@@ -67,6 +67,28 @@ def _model_default(key: str, fallback):
     return _MODEL_DEFAULTS.get(LILLYCAM_MODEL, {}).get(key, fallback)
 
 
+# Stream presets offered in the web UI, per model. The middle one is the
+# default and matches STREAM_* above. Aspect ratio follows the sensor
+# (standard 4:3 IMX219, pro 16:9 IMX708) so digital zoom never distorts.
+STREAM_PRESETS: dict[str, list[dict]] = {
+    "standard": [
+        {"key": "smooth", "label": "Smooth", "width": 480, "height": 360, "fps": 20, "quality": 60},
+        {"key": "balanced", "label": "Balanced", "width": 640, "height": 480, "fps": 15, "quality": 70},
+        {"key": "sharp", "label": "Sharp", "width": 800, "height": 600, "fps": 10, "quality": 80},
+    ],
+    "pro": [
+        {"key": "smooth", "label": "Smooth", "width": 854, "height": 480, "fps": 30, "quality": 65},
+        {"key": "balanced", "label": "Balanced", "width": 1280, "height": 720, "fps": 30, "quality": 80},
+        {"key": "sharp", "label": "Sharp", "width": 1920, "height": 1080, "fps": 15, "quality": 85},
+    ],
+}
+
+
+def stream_presets() -> list[dict]:
+    """Stream presets for this model profile."""
+    return STREAM_PRESETS.get(LILLYCAM_MODEL, STREAM_PRESETS["standard"])
+
+
 # --- Flask ---
 FLASK_HOST: str = _str("FLASK_HOST", "0.0.0.0")
 FLASK_PORT: int = _int("FLASK_PORT", 5000)
@@ -129,12 +151,27 @@ OLED_HEIGHT: int = _int("OLED_HEIGHT", 32)
 OLED_ANIMATE: bool = _bool("OLED_ANIMATE", True)  # animated cat face (set false for static text only)
 OLED_FPS: int = _int("OLED_FPS", _model_default("OLED_FPS", 6))  # per-model (standard 6, pro 12)
 
-# --- Vision (cat recognition, opt-in) ---
+# --- Runtime state ---
+# Anything the app writes at runtime (stream settings, push keys) lives here,
+# outside the code tree, so a redeploy does not wipe it.
+STATE_DIR: Path = Path(_str("STATE_DIR", str(Path.home() / ".lillycam")))
+
+# --- Vision (cat recognition, pro only) ---
 # A quantized SSD MobileNet TFLite model runs on a small lores frame in a
-# background thread. It is off by default: on the single-core standard build it
-# eats the CPU budget the MJPEG encoder needs. Recommended on the pro build.
+# background thread. This is a pro-only feature: the standard build is a
+# single-core Zero W whose one core is already spoken for by the MJPEG encoder,
+# so it is refused there rather than offered and disappointing.
 # The model is not vendored in this repo; see docs/vision.md for the download.
-VISION_ENABLED: bool = _bool("VISION_ENABLED", False)
+_VISION_REQUESTED: bool = _bool("VISION_ENABLED", False)
+VISION_ENABLED: bool = _VISION_REQUESTED and IS_PRO
+# Set when the config asked for vision on hardware that cannot run it, so
+# startup can say so out loud instead of silently ignoring the setting.
+VISION_REFUSED: str | None = (
+    "VISION_ENABLED is set but cat recognition needs the pro build "
+    f"(Pi Zero 2 W); LILLYCAM_MODEL is '{LILLYCAM_MODEL}'"
+    if _VISION_REQUESTED and not IS_PRO
+    else None
+)
 VISION_MODEL: Path = Path(
     _str("VISION_MODEL", str(Path.home() / ".lillycam" / "models" / "detect.tflite"))
 )
@@ -157,7 +194,7 @@ VISION_NOTIFY_COOLDOWN: float = _float("VISION_NOTIFY_COOLDOWN", 300.0)
 # --- Servo auto-tracking (needs VISION_ENABLED) ---
 # Pans the base to keep the detected cat centered while you are watching.
 # Runs only while the camera is on and a device holds control.
-VISION_TRACK: bool = _bool("VISION_TRACK", False)
+VISION_TRACK: bool = _bool("VISION_TRACK", False) and VISION_ENABLED
 VISION_TRACK_DEADBAND: float = _float("VISION_TRACK_DEADBAND", 0.12)  # ignore offsets inside this fraction of frame width
 VISION_TRACK_GAIN: float = _float("VISION_TRACK_GAIN", 40.0)  # degrees per full-frame offset
 VISION_TRACK_STEP_MAX: float = _float("VISION_TRACK_STEP_MAX", 8.0)  # max degrees per correction

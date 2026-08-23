@@ -120,6 +120,9 @@ body[data-state="watching"] .viewport .vp-on{ display:block; }
 .vp-on .feed{
   position:absolute; inset:0;
   width:100%; height:100%; object-fit:cover; background:#000; display:block;
+  /* the pinch preview transform is applied here; centre origin keeps the
+     anchored point put, and no transition keeps it stuck to the fingers */
+  transform-origin:50% 50%; will-change:transform;
 }
 .vp-on .live-tag{
   position:absolute; top:12px; left:12px;
@@ -134,7 +137,7 @@ body[data-state="watching"] .viewport .vp-on{ display:block; }
 }
 
 /* detection overlay: boxes are absolutely placed by app.js in feed pixels */
-.det-layer{ position:absolute; inset:0; pointer-events:none; }
+.det-layer{ position:absolute; inset:0; pointer-events:none; transform-origin:50% 50%; }
 .det-box{
   position:absolute; border:2px solid var(--eye); border-radius:10px;
   box-shadow:0 0 0 1px rgba(18,17,16,.55), 0 0 14px var(--eye-glow);
@@ -312,6 +315,27 @@ input[type=range]::-moz-range-thumb{
 .talk .bars i:nth-child(4){ animation-delay:.45s; }
 @keyframes eq{ 0%,100%{ transform:scaleY(.35);} 50%{ transform:scaleY(1);} }
 .talk-hint{ text-align:center; font-size:12.5px; color:var(--tux-muted); margin-top:9px; }
+
+/* ---------- segmented control (stream presets) ---------- */
+.seg{
+  display:grid; grid-auto-flow:column; grid-auto-columns:1fr; gap:4px;
+  padding:4px; border-radius:var(--r-btn);
+  background:var(--tux-surface-2); border:1px solid var(--tux-line);
+}
+.seg-btn{
+  min-height:44px; padding:0 6px; border:0; border-radius:12px;
+  background:transparent; color:var(--tux-muted); cursor:pointer;
+  font:750 15px/1 var(--font);
+  transition:background .15s, color .15s, transform .08s;
+}
+.seg-btn:active{ transform:scale(.97); }
+.seg-btn.on{ background:var(--eye); color:var(--ink); }
+.seg-btn:disabled{ opacity:.5; cursor:progress; }
+.seg-note{
+  margin-top:11px; text-align:center;
+  font-size:12.5px; font-weight:600; color:var(--tux-muted);
+  font-variant-numeric:tabular-nums;
+}
 
 /* ---------- toggle row (auto-tracking) ---------- */
 .toggle-row{

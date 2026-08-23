@@ -107,6 +107,8 @@ function detachStream() {
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
   streamImg.removeAttribute("src");  // drop the MJPEG connection
+  streamImg.style.transform = "";    // no stale zoom preview on the next frame
+  detLayer.style.transform = "";
 }
 
 function renderCam() {
@@ -358,7 +360,11 @@ document.getElementById("btn-capture").addEventListener("click", async () => {
 const zoomInBtn = document.getElementById("zoom-in");
 const zoomOutBtn = document.getElementById("zoom-out");
 const zoomVal = document.getElementById("zoom-val");
+// zoomState is what the finger has asked for; shownState is what the Pi is
+// actually cropping right now. Over Tailscale those differ by a round trip, so
+// the gap is rendered as a CSS transform and the gesture feels immediate.
 const zoomState = { zoom: 1, max: 4, cx: 0.5, cy: 0.5 };
+const shownState = { zoom: 1, cx: 0.5, cy: 0.5 };
 let zoomInFlight = false;
 let zoomDirty = false;
 
@@ -367,12 +373,36 @@ function paintZoom() {
   zoomOutBtn.disabled = zoomState.zoom <= 1.001;
   zoomInBtn.disabled = zoomState.zoom >= zoomState.max - 0.001;
   body.classList.toggle("zoomed", zoomState.zoom > 1.001);
+  paintPreview();
+}
+
+// Map the frame the Pi is sending onto the framing the finger has asked for.
+// Once the Pi catches up the two agree and the transform drops away, so any
+// error here self-corrects within one round trip.
+function paintPreview() {
+  const k = zoomState.zoom / shownState.zoom;
+  // Where the wanted center sits inside the frame currently being sent, 0-1.
+  const px = 0.5 + (zoomState.cx - shownState.cx) * shownState.zoom;
+  const py = 0.5 + (zoomState.cy - shownState.cy) * shownState.zoom;
+  const settled = Math.abs(k - 1) < 0.005 && Math.abs(px - 0.5) < 0.002 && Math.abs(py - 0.5) < 0.002;
+  const css = settled
+    ? ""
+    : `scale(${k.toFixed(4)}) translate(${((0.5 - px) * 100).toFixed(3)}%, ${((0.5 - py) * 100).toFixed(3)}%)`;
+  streamImg.style.transform = css;
+  detLayer.style.transform = css;  // keep the detection boxes glued to the image
 }
 
 function applyZoomResponse(d) {
-  if (typeof d.zoom === "number") zoomState.zoom = d.zoom;
   if (typeof d.max === "number") zoomState.max = d.max;
-  if (Array.isArray(d.center)) { zoomState.cx = d.center[0]; zoomState.cy = d.center[1]; }
+  if (typeof d.zoom === "number") shownState.zoom = d.zoom;
+  if (Array.isArray(d.center)) { shownState.cx = d.center[0]; shownState.cy = d.center[1]; }
+  // Only adopt the server's framing as our own when no gesture is outstanding,
+  // otherwise a slow reply would drag the view back under the finger.
+  if (!zoomDirty && !pinch && !pan) {
+    zoomState.zoom = shownState.zoom;
+    zoomState.cx = shownState.cx;
+    zoomState.cy = shownState.cy;
+  }
   paintZoom();
 }
 
@@ -400,7 +430,7 @@ async function flushZoom() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(sent),
     });
-    if (res.ok && !zoomDirty) applyZoomResponse(await res.json());
+    if (res.ok) applyZoomResponse(await res.json());
   } catch { /* the next gesture retries */ }
   zoomInFlight = false;
   if (zoomDirty) { zoomDirty = false; flushZoom(); }
@@ -450,16 +480,23 @@ streamImg.addEventListener("dblclick", (e) => {
   sendZoom(zoomState.zoom + 1, s.cx, s.cy);
 });
 
-// Pinch to zoom, one-finger drag to pan once zoomed in.
+// Pinch anchors on the spot you grabbed: whatever is between your fingers when
+// the gesture starts stays between them as you spread, and sliding both fingers
+// moves the view. One finger drags the view around once zoomed in.
 let pinch = null;
 let pan = null;
 const touchDist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+const touchMid = (t) => ({ x: (t[0].clientX + t[1].clientX) / 2, y: (t[0].clientY + t[1].clientY) / 2 });
 
 streamImg.addEventListener("touchstart", (e) => {
   if (e.touches.length === 2) {
-    pinch = { dist: touchDist(e.touches), zoom: zoomState.zoom };
-    pan = null;
     e.preventDefault();
+    const mid = touchMid(e.touches);
+    const { fx, fy } = pointToFrame(mid.x, mid.y);
+    // The sensor point under the fingers. Holding this still is what makes the
+    // gesture feel like it is grabbing the image rather than a zoom slider.
+    pinch = { dist: touchDist(e.touches), zoom: zoomState.zoom, anchor: frameToSensor(fx, fy) };
+    pan = null;
   } else if (e.touches.length === 1 && zoomState.zoom > 1.001) {
     pan = { x: e.touches[0].clientX, y: e.touches[0].clientY, cx: zoomState.cx, cy: zoomState.cy };
   }
@@ -468,7 +505,15 @@ streamImg.addEventListener("touchstart", (e) => {
 streamImg.addEventListener("touchmove", (e) => {
   if (pinch && e.touches.length === 2) {
     e.preventDefault();
-    sendZoom(pinch.zoom * (touchDist(e.touches) / pinch.dist));
+    const zoom = clamp(pinch.zoom * (touchDist(e.touches) / pinch.dist), 1, zoomState.max);
+    // Re-center so the anchor lands back under the (possibly moved) midpoint.
+    const mid = touchMid(e.touches);
+    const { fx, fy } = pointToFrame(mid.x, mid.y);
+    sendZoom(
+      zoom,
+      pinch.anchor.cx - (fx - 0.5) / zoom,
+      pinch.anchor.cy - (fy - 0.5) / zoom,
+    );
   } else if (pan && e.touches.length === 1) {
     e.preventDefault();
     const r = feedRect();
@@ -479,9 +524,22 @@ streamImg.addEventListener("touchmove", (e) => {
   }
 }, { passive: false });
 
-const endGesture = () => { pinch = null; pan = null; };
-streamImg.addEventListener("touchend", endGesture);
+function endGesture() {
+  if (!pinch && !pan) return;
+  pinch = pan = null;
+  flushZoom();  // make sure the Pi ends up on the framing the finger left behind
+}
+streamImg.addEventListener("touchend", (e) => { if (e.touches.length === 0) endGesture(); });
 streamImg.addEventListener("touchcancel", endGesture);
+
+// Trackpad and mouse-wheel zoom, anchored on the pointer the same way.
+streamImg.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const zoom = clamp(zoomState.zoom * Math.exp(-e.deltaY / 300), 1, zoomState.max);
+  const { fx, fy } = pointToFrame(e.clientX, e.clientY);
+  const anchor = frameToSensor(fx, fy);
+  sendZoom(zoom, anchor.cx - (fx - 0.5) / zoom, anchor.cy - (fy - 0.5) / zoom);
+}, { passive: false });
 
 // --- Cat recognition overlay ---
 // Polls the detector for boxes and draws them over the feed. Everything here
@@ -562,6 +620,56 @@ btnTrack.addEventListener("click", async () => {
   } catch { /* the next poll re-syncs the switch */ }
 });
 
+// --- Stream settings ---
+// Resolution, frame rate and quality are the knobs worth reaching for on a
+// phone connection, so they live in the UI rather than in .env. Applying one
+// restarts the stream, and the server tells us when to re-attach.
+const segBox = document.getElementById("stream-presets");
+const streamNote = document.getElementById("stream-note");
+
+function paintStream(d) {
+  streamNote.textContent =
+    `${d.width}\u00d7${d.height} \u00b7 ${d.fps} fps \u00b7 quality ${d.quality}`;
+  const frag = document.createDocumentFragment();
+  for (const p of d.presets || []) {
+    const b = document.createElement("button");
+    b.className = "seg-btn" + (p.current ? " on" : "");
+    b.textContent = p.label;
+    b.setAttribute("aria-pressed", p.current ? "true" : "false");
+    b.title = `${p.width}\u00d7${p.height} at ${p.fps} fps`;
+    b.addEventListener("click", () => sendStream({ preset: p.key }));
+    frag.appendChild(b);
+  }
+  segBox.replaceChildren(frag);
+}
+
+async function syncStream() {
+  try { paintStream(await (await fetch("/stream/settings")).json()); } catch { /* retry later */ }
+}
+
+async function sendStream(payload) {
+  segBox.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+  streamNote.textContent = "Applying\u2026";
+  try {
+    const res = await fetch("/stream/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const d = await res.json();
+    if (!res.ok) { streamNote.textContent = d.error || "Could not apply"; return; }
+    paintStream(d);
+    // The stream was torn down and rebuilt, so re-open it now instead of
+    // leaving the client to notice the stall.
+    if (d.restarted && camOn && haveControl) setTimeout(attachStream, 400);
+  } catch {
+    streamNote.textContent = "Network error";
+  } finally {
+    segBox.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+  }
+}
+
 // --- Boot: claim control (or show the lock overlay) ---
 paintZoom();
+syncStream();
 claim(false);

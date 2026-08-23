@@ -49,6 +49,13 @@ def create_app(camera=None, stepper=None, servo=None, display=None,
 
     log.info("Model profile: %s", config.LILLYCAM_MODEL)
 
+    from lillycam.settings import stream
+
+    log.info(
+        "Stream: %dx%d @ %dfps q=%d (%s)",
+        stream.width, stream.height, stream.fps, stream.quality, stream.as_dict()["preset"],
+    )
+
     if config.PUSH_ENABLED:
         try:
             from lillycam.web.push import init_push, push_bp

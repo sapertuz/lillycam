@@ -1,0 +1,166 @@
+"""Tests for runtime stream settings (presets, validation, persistence)."""
+
+import json
+
+import pytest
+
+from lillycam import config
+from lillycam.settings import StreamSettings
+
+
+@pytest.fixture()
+def state_dir(tmp_path, monkeypatch):
+    """Redirect saved settings into a temp dir so tests never touch ~/.lillycam."""
+    monkeypatch.setattr(config, "STATE_DIR", tmp_path)
+    return tmp_path
+
+
+def test_defaults_come_from_config(state_dir):
+    s = StreamSettings()
+    assert (s.width, s.height, s.fps, s.quality) == (
+        config.STREAM_WIDTH, config.STREAM_HEIGHT, config.STREAM_FPS, config.STREAM_QUALITY,
+    )
+
+
+def test_applying_a_preset_sets_every_value(state_dir):
+    s = StreamSettings()
+    d = s.apply(preset="smooth")
+    smooth = next(p for p in config.stream_presets() if p["key"] == "smooth")
+    assert (d["width"], d["height"], d["fps"], d["quality"]) == (
+        smooth["width"], smooth["height"], smooth["fps"], smooth["quality"],
+    )
+    assert d["preset"] == "smooth"
+
+
+def test_presets_mark_the_current_one(state_dir):
+    s = StreamSettings()
+    s.apply(preset="sharp")
+    current = [p["key"] for p in s.presets() if p["current"]]
+    assert current == ["sharp"]
+
+
+def test_individual_overrides_land_outside_any_preset(state_dir):
+    """Hand-tuned values report as "custom" rather than pretending to be a preset."""
+    s = StreamSettings()
+    d = s.apply(quality=42)
+    assert d["quality"] == 42
+    assert d["preset"] == "custom"
+
+
+def test_unknown_preset_is_rejected(state_dir):
+    s = StreamSettings()
+    with pytest.raises(ValueError, match="unknown preset"):
+        s.apply(preset="cinematic")
+
+
+def test_unknown_setting_is_rejected(state_dir):
+    s = StreamSettings()
+    with pytest.raises(ValueError, match="unknown setting"):
+        s.apply(bitrate=900)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"quality": 0}, {"quality": 200}, {"fps": 0}, {"fps": 120}, {"width": 10}, {"height": 9000}],
+)
+def test_out_of_range_values_are_rejected(state_dir, bad):
+    """The camera would refuse these, so they never reach it."""
+    s = StreamSettings()
+    before = s.as_dict()
+    with pytest.raises(ValueError):
+        s.apply(**bad)
+    assert s.as_dict() == before  # and nothing was half-applied
+
+
+def test_a_choice_survives_a_restart(state_dir):
+    s = StreamSettings()
+    s.apply(preset="sharp")
+    assert json.loads((state_dir / "stream.json").read_text())["fps"] == s.fps
+    assert StreamSettings().as_dict()["preset"] == "sharp"  # a fresh process
+
+
+def test_reset_drops_the_saved_choice(state_dir):
+    s = StreamSettings()
+    s.apply(preset="sharp")
+    d = s.reset()
+    assert d["width"] == config.STREAM_WIDTH
+    assert not (state_dir / "stream.json").exists()
+    assert StreamSettings().width == config.STREAM_WIDTH
+
+
+def test_a_corrupt_saved_file_is_ignored(state_dir):
+    """A truncated write must not stop LillyCam from booting."""
+    (state_dir / "stream.json").write_text("{not json")
+    assert StreamSettings().width == config.STREAM_WIDTH
+
+
+def test_saved_values_outside_the_valid_range_are_ignored(state_dir):
+    (state_dir / "stream.json").write_text(json.dumps({"width": 640, "height": 480, "fps": 999, "quality": 70}))
+    assert StreamSettings().fps == config.STREAM_FPS
+
+
+def test_presets_keep_the_sensor_aspect_ratio():
+    """A preset whose aspect differs from the sensor would distort under zoom."""
+    for model, presets in config.STREAM_PRESETS.items():
+        ratios = {round(p["width"] / p["height"], 2) for p in presets}
+        assert len(ratios) == 1, f"{model} presets mix aspect ratios: {ratios}"
+
+
+# --- the camera actually reads these ---
+
+class _FakePicam:
+    """Records what picamera2 was asked to configure."""
+
+    def __init__(self, reject_raw=False):
+        self.reject_raw = reject_raw
+        self.calls = []
+
+    def create_video_configuration(self, **kwargs):
+        if self.reject_raw and "raw" in kwargs:
+            raise RuntimeError("no such sensor mode")
+        self.calls.append(kwargs)
+        return kwargs
+
+
+def test_the_camera_configures_from_the_live_settings(state_dir, monkeypatch):
+    """Changing a preset must reach picamera2, not just the JSON file."""
+    from lillycam import settings as settings_mod
+    from lillycam.camera import Camera
+
+    live = settings_mod.StreamSettings()
+    live.apply(preset="sharp")
+    monkeypatch.setattr("lillycam.camera.stream_settings", live)
+
+    cam = Camera()
+    fake = _FakePicam()
+    cfg = cam._build_stream_config(fake)
+    sharp = next(p for p in config.stream_presets() if p["key"] == "sharp")
+    assert cfg["main"]["size"] == (sharp["width"], sharp["height"])
+    assert cfg["controls"]["FrameRate"] == sharp["fps"]
+
+
+def test_a_rejected_sensor_mode_falls_back_instead_of_failing(state_dir, monkeypatch):
+    """IMX219 and IMX708 take different raw modes; a wrong guess must not be fatal."""
+    from lillycam import settings as settings_mod
+    from lillycam.camera import Camera
+
+    monkeypatch.setattr("lillycam.camera.stream_settings", settings_mod.StreamSettings())
+    cfg = Camera()._build_stream_config(_FakePicam(reject_raw=True))
+    assert "raw" not in cfg
+    assert "main" in cfg and "controls" in cfg
+
+
+def test_the_detector_stream_never_exceeds_the_main_stream(state_dir, monkeypatch):
+    """The Smooth preset can be smaller than the default lores size."""
+    from lillycam import settings as settings_mod
+    from lillycam.camera import Camera
+
+    live = settings_mod.StreamSettings()
+    live.apply(width=240, height=180)
+    monkeypatch.setattr("lillycam.camera.stream_settings", live)
+    monkeypatch.setattr(config, "VISION_ENABLED", True)
+
+    cam = Camera()
+    cfg = cam._build_stream_config(_FakePicam())
+    assert cfg["lores"]["size"] == (240, 180)
+    assert cfg["lores"]["size"] <= cfg["main"]["size"]

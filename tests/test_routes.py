@@ -14,6 +14,7 @@ def _mock_camera():
     camera.zoom = 1.0
     camera.center = (0.5, 0.5)
     camera.set_zoom.side_effect = lambda z, cx=None, cy=None: min(4.0, max(1.0, z))
+    camera.restart.return_value = False
     return camera
 
 
@@ -261,3 +262,75 @@ def test_vision_track_needs_control(vision_client):
     c, *_ = vision_client
     other = c.application.test_client()
     assert other.post("/vision/track", json={"on": True}).status_code == 423
+
+
+# --- Stream settings ---
+
+@pytest.fixture()
+def settings_dir(tmp_path, monkeypatch):
+    """Keep saved stream settings out of the developer's real ~/.lillycam."""
+    from lillycam import config
+    from lillycam.settings import stream
+
+    monkeypatch.setattr(config, "STATE_DIR", tmp_path)
+    yield tmp_path
+    stream.reset()
+
+
+def test_stream_settings_state_lists_presets(client, settings_dir):
+    """GET /stream/settings reports the live values and this model's presets."""
+    c, *_ = client
+    d = c.get("/stream/settings").get_json()
+    assert {"width", "height", "fps", "quality", "preset", "presets"} <= set(d)
+    assert [p["key"] for p in d["presets"]] == ["smooth", "balanced", "sharp"]
+    assert sum(p["current"] for p in d["presets"]) <= 1
+
+
+def test_applying_a_preset_restarts_the_stream(client, settings_dir):
+    """A settings change tears the stream down and back up with the new config."""
+    c, *_ = client
+    cam = c.application.camera
+    cam.restart.return_value = True
+    d = c.post("/stream/settings", json={"preset": "smooth"}).get_json()
+    assert d["preset"] == "smooth"
+    assert d["restarted"] is True
+    cam.restart.assert_called_once()
+
+
+def test_applying_an_individual_setting(client, settings_dir):
+    c, *_ = client
+    d = c.post("/stream/settings", json={"quality": 55}).get_json()
+    assert d["quality"] == 55 and d["preset"] == "custom"
+
+
+def test_an_unknown_preset_is_a_400(client, settings_dir):
+    c, *_ = client
+    res = c.post("/stream/settings", json={"preset": "imax"})
+    assert res.status_code == 400
+    assert "unknown preset" in res.get_json()["error"]
+
+
+def test_an_impossible_setting_is_a_400(client, settings_dir):
+    """Bad numbers are refused before the camera is reconfigured with them."""
+    c, *_ = client
+    cam = c.application.camera
+    cam.restart.reset_mock()
+    assert c.post("/stream/settings", json={"fps": 999}).status_code == 400
+    cam.restart.assert_not_called()
+
+
+def test_reset_returns_to_the_configured_defaults(client, settings_dir):
+    from lillycam import config
+
+    c, *_ = client
+    c.post("/stream/settings", json={"preset": "sharp"})
+    d = c.post("/stream/settings", json={"reset": True}).get_json()
+    assert d["width"] == config.STREAM_WIDTH and d["fps"] == config.STREAM_FPS
+
+
+def test_stream_settings_need_control(client, settings_dir):
+    """Someone without the control slot cannot re-encode the feed under you."""
+    c, *_ = client
+    other = c.application.test_client()
+    assert other.post("/stream/settings", json={"preset": "smooth"}).status_code == 423
+    assert other.get("/stream/settings").status_code == 200  # reading is fine
