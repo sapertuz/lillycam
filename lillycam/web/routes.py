@@ -225,7 +225,9 @@ def _settings_payload() -> dict:
         "available": {
             "vision": detector is not None,
             "vision_reason": config.VISION_REFUSED or _vision_reason(detector),
-            "tracking": current_app.tracker is not None,
+            # Tracking is pointless during a tile sweep: a full pass takes tens
+            # of seconds, so a correction would always chase where she was.
+            "tracking": current_app.tracker is not None and not config.VISION_TILES,
             # Whether push really came up, not just whether it was asked for:
             # PUSH_ENABLED with pywebpush missing registers no blueprint, and
             # the panel should not offer alerts that can never be sent.
@@ -251,10 +253,14 @@ def _version() -> str:
 
 
 def _vision_reason(detector) -> str | None:
-    """Why cat recognition is unavailable, when it is."""
+    """Why cat recognition is unavailable or hobbled, when it is."""
     from lillycam import config
+    from lillycam.settings import stream
 
     if detector is not None:
+        if config.VISION_TILES and stream.width < 1600:
+            return (f"Scanning for a distant cat needs a sharper stream; this one is "
+                    f"{stream.width}px wide. Pick Sharp above.")
         return None
     if not config.VISION_ENABLED:
         return "Set VISION_ENABLED in .env and restart (see docs/vision.md)"

@@ -40,6 +40,39 @@ def test_yuv420_tolerates_a_padded_stride():
     assert rgb.shape == (h, w, 3)
 
 
+def test_resize_asks_for_a_smooth_resize():
+    """It must be bilinear, and the difference is not subtle.
+
+    Measured on a real frame: the same cat scored 0.66 resized bilinear and was
+    not detected at all resized nearest, because dropping pixels aliases away
+    exactly the fine detail a small subject is made of.
+    """
+    from PIL import Image as PILImage  # a MagicMock here; real on the Pi
+
+    PILImage.fromarray.return_value.resize.return_value = np.zeros((300, 300, 3), dtype=np.uint8)
+    out = vision.resize(np.zeros((40, 60, 3), dtype=np.uint8), 300, 300)
+    assert out.shape == (300, 300, 3)
+    args, _ = PILImage.fromarray.return_value.resize.call_args
+    assert args[0] == (300, 300)
+    assert args[1] is PILImage.BILINEAR
+
+
+def test_resize_falls_back_without_pil(monkeypatch):
+    """A stripped install should degrade, not crash."""
+    import builtins
+
+    real = builtins.__import__
+
+    def no_pil(name, *a, **k):
+        if name == "PIL":
+            raise ImportError("no PIL")
+        return real(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", no_pil)
+    out = vision.resize(np.zeros((40, 60, 3), dtype=np.uint8), 300, 300)
+    assert out.shape == (300, 300, 3)
+
+
 def test_resize_nn_changes_shape_and_keeps_channels():
     img = np.zeros((240, 320, 3), dtype=np.uint8)
     img[0, 0] = 255
@@ -369,3 +402,85 @@ def test_an_explicit_lores_height_still_wins(monkeypatch):
 
     monkeypatch.setattr(config, "VISION_LORES_HEIGHT", 240)
     assert lores_size((1280, 720)) == (320, 240)
+
+
+# --- tiled sweep geometry ---
+
+def test_a_tile_grid_covers_the_whole_frame():
+    from lillycam.vision import tile_boxes
+
+    boxes = tile_boxes(1920, 1080, 3, 0.0, (0, 0, 1, 1))
+    assert len(boxes) == 9
+    assert boxes[0][:2] == (0, 0)
+    assert boxes[-1][2:] == (1920, 1080)
+
+
+def test_tiles_overlap_so_a_seam_cannot_hide_her():
+    """A cat straddling two tiles must be whole in at least one of them."""
+    from lillycam.vision import tile_boxes
+
+    plain = tile_boxes(1000, 1000, 2, 0.0, (0, 0, 1, 1))
+    padded = tile_boxes(1000, 1000, 2, 0.25, (0, 0, 1, 1))
+    assert padded[0][2] > plain[0][2]      # first tile reaches past the seam
+    assert padded[3][0] < plain[3][0]      # and the next one reaches back
+
+
+def test_tiles_stay_inside_the_frame():
+    from lillycam.vision import tile_boxes
+
+    for x0, y0, x1, y1 in tile_boxes(1920, 1080, 5, 0.5, (0, 0, 1, 1)):
+        assert 0 <= x0 < x1 <= 1920
+        assert 0 <= y0 < y1 <= 1080
+
+
+def test_a_zone_keeps_the_sweep_inside_it():
+    """Trimming out ceiling and walls is what keeps a sweep short."""
+    from lillycam.vision import tile_boxes
+
+    zone = (0.0, 0.5, 1.0, 0.5)   # bottom half only
+    for _, y0, _, y1 in tile_boxes(1920, 1080, 4, 0.25, zone):
+        assert y0 >= 540 and y1 <= 1080
+
+
+def test_zone_box_is_the_whole_zone():
+    from lillycam.vision import zone_box
+
+    assert zone_box(1000, 800, (0.1, 0.2, 0.5, 0.5)) == (100, 160, 600, 560)
+
+
+def test_zone_parsing_survives_nonsense(monkeypatch):
+    monkeypatch.setattr(config, "VISION_ZONE", "not,a,zone,at all")
+    assert config.vision_zone() == (0.0, 0.0, 1.0, 1.0)
+    monkeypatch.setattr(config, "VISION_ZONE", "0.2,0.3,0.5,0.4")
+    assert config.vision_zone() == pytest.approx((0.2, 0.3, 0.5, 0.4))
+    monkeypatch.setattr(config, "VISION_ZONE", "0.8,0,1,1")  # width overflows
+    x, y, w, h = config.vision_zone()
+    assert x + w <= 1.0
+
+
+# --- mapping a tile detection back onto the frame ---
+
+def test_a_detection_in_a_tile_maps_onto_the_frame():
+    """The overlay draws in frame coordinates, so tile hits must be translated."""
+    from lillycam.vision import _to_frame
+
+    # a box filling the middle of a tile that sits in the frame's lower right
+    det = Detection(label="cat", score=0.9, box=(0.25, 0.25, 0.5, 0.5))
+    moved = _to_frame(det, (960, 540, 1920, 1080), 1920, 1080)
+    assert moved.box == pytest.approx((0.625, 0.625, 0.25, 0.25))
+    assert moved.cx == pytest.approx(0.75)
+    assert moved.cy == pytest.approx(0.75)
+
+
+def test_a_full_frame_detection_is_unchanged():
+    from lillycam.vision import _to_frame
+
+    det = Detection(label="cat", score=0.9, box=(0.1, 0.2, 0.3, 0.4))
+    same = _to_frame(det, (0, 0, 1920, 1080), 1920, 1080)
+    assert same.box == pytest.approx(det.box)
+
+
+def test_dog_is_accepted_by_default():
+    """This model labels a cat as a dog constantly; on this camera that is her."""
+    assert "dog" in config.VISION_CLASSES
+    assert "cat" in config.VISION_CLASSES

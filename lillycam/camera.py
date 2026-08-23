@@ -95,8 +95,9 @@ class Camera:
         self._zoom = 1.0
         self._center = (0.5, 0.5)
         # A second, small stream for the detector. Requested only when vision is
-        # on: it costs a little ISP bandwidth on every frame.
-        self._want_lores = config.VISION_ENABLED
+        # on and not tiling: a tiled sweep needs full-resolution crops, so it
+        # reads the main stream instead and the extra ISP stream would be waste.
+        self._want_lores = config.VISION_ENABLED and not config.VISION_TILES
 
     @property
     def is_streaming(self) -> bool:
@@ -343,6 +344,25 @@ class Camera:
                 return self._cam.capture_array("lores")
             except Exception as exc:
                 log.debug("lores capture failed: %s", exc)
+                return None
+
+    def capture_main(self):
+        """Grab the full-resolution stream frame as RGB, or None if unavailable.
+
+        This is what the tiled detector crops from: tiles have to carry native
+        detail, and a frame downscaled first then cropped does not detect
+        (measured). Costs about 55ms for 1080p, so callers should cache it
+        across several tiles rather than grabbing one per inference.
+        """
+        with self._lock:
+            if not self._streaming or self._cam is None:
+                return None
+            try:
+                # The video configuration's main stream is XBGR8888; the first
+                # three channels are RGB and the fourth is padding.
+                return self._cam.capture_array("main")[:, :, :3]
+            except Exception as exc:
+                log.debug("main capture failed: %s", exc)
                 return None
 
     def capture_still(self) -> Path:

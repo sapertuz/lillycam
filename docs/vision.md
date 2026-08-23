@@ -147,10 +147,57 @@ chairs and plants those ten slots are taken by big confident objects long before
 a small cat. More pixels do not help, and neither does slicing the frame into
 tiles: both were tried and neither found a cat occupying 6% of the width.
 
-So aim the camera at where she actually turns up, and use zoom. The detector
-reads the same sensor crop the live view does, so zooming in makes her bigger to
-the model too, which is why `ZOOM_MAX` is 8. A cat at the dispenser is close and
-large; a cat across the room is not going to be found however you tune it.
+You cannot fix that with a better model. Four were measured against a cat at 6%
+of frame width, and none found her:
+
+| Model | Input | ms | Found her |
+|---|---|---|---|
+| SSD MobileNet (default) | 300x300 | 143 | no |
+| EfficientDet-Lite0 | 320x320 | 287 | no |
+| EfficientDet-Lite1 | 384x384 | 559 | no |
+| EfficientDet-Lite2 | 448x448 | 872 | no |
+| EfficientDet-Lite3 | 512x512 | 1587 | no |
+
+Nor is a cat-only model the answer: class filtering happens after detection, so
+it cannot change what the network resolves. Pasting the same cat on a blank
+background, with nothing at all to compete with, still failed below 40%.
+
+### Tiled scanning
+
+What does work is showing the model small pieces of a big frame, so the cat
+fills a decent part of whatever it is looking at. Set `VISION_TILES` and the
+detector sweeps a grid, one tile per tick, each one cropped at full resolution
+from the live stream:
+
+```ini
+VISION_TILES=9        # a 9x9 grid, so 81 tiles
+VISION_FPS=3          # tiles per second, so a full pass every 27 seconds
+```
+
+That is the default on the pro build. On the scene those measurements came from
+it finds a cat occupying 6% of the frame, scoring 0.66, and places her within
+half a percent of her true position.
+
+Two things it needs:
+
+- **A stream at least 1600px wide.** Tiles must carry native detail; cropping
+  them from a 1280px frame detected nothing, from 1920px it did. Pick the Sharp
+  preset. The Settings panel says so if your stream is too small.
+- **Patience.** A full pass takes `tiles^2 / VISION_FPS` seconds. That is fine
+  for a "Lilly is here" alert and useless for anything live, which is why servo
+  tracking is switched off while tiling and the Settings toggle hides itself.
+
+`VISION_WIDE_EVERY` (default 10) makes every tenth tick look at the whole frame
+instead of a tile, so a cat close to the camera is still found promptly.
+`VISION_ZONE` trims the sweep to where she can actually be: cutting out ceiling
+and walls shortens every pass proportionally.
+
+```ini
+VISION_ZONE=0,0.4,1,0.6   # x, y, width, height as fractions: the bottom 60%
+```
+
+Set `VISION_TILES=0` to go back to inspecting the whole frame each tick, which
+is right when the camera is close to where she sits.
 
 `/vision/debug/frame.jpg` returns the exact frame the detector read, which is
 worth a look if you suspect the image itself rather than the model. It needs the

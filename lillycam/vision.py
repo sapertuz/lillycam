@@ -29,6 +29,25 @@ log = logging.getLogger(__name__)
 
 # Detections below this are not worth keeping even for diagnosis.
 _RAW_FLOOR = 0.10
+# How long a cached full-resolution frame may be reused across tiles.
+_FRAME_MAX_AGE = 2.0
+# Below this the tiles carry too little detail for a distant cat (measured:
+# cropping tiles from a 1280px frame never detected one, 1920px did).
+_MIN_TILED_WIDTH = 1600
+
+
+def _to_frame(det: "Detection", crop: tuple[int, int, int, int],
+              width: int, height: int) -> "Detection":
+    """Re-express a detection from crop coordinates into frame coordinates."""
+    x0, y0, x1, y1 = crop
+    cw, ch = (x1 - x0), (y1 - y0)
+    bx, by, bw, bh = det.box
+    return Detection(
+        label=det.label,
+        score=det.score,
+        box=((x0 + bx * cw) / width, (y0 + by * ch) / height,
+             bw * cw / width, bh * ch / height),
+    )
 
 # Label set the stock TFLite/Coral COCO detection models are trained against.
 # Used when VISION_LABELS is not set. The gaps are real: the COCO-90 id space
@@ -94,11 +113,61 @@ def yuv420_to_rgb(arr: np.ndarray, width: int, height: int) -> np.ndarray:
 
 
 def resize_nn(img: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
-    """Nearest-neighbour resize. Cheap, and plenty for a 300x300 detector input."""
+    """Nearest-neighbour resize. Only a fallback: see `resize`."""
     h, w = img.shape[:2]
     yi = (np.arange(out_h) * h) // out_h
     xi = (np.arange(out_w) * w) // out_w
     return img[yi][:, xi]
+
+
+def resize(img: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
+    """Resize a frame to the model's input size, smoothly.
+
+    Bilinear, not nearest-neighbour, and the difference is not subtle: on a
+    real frame the same cat scored 0.66 resized bilinear and was not detected
+    at all resized nearest. Dropping pixels aliases away exactly the fine
+    detail a small subject is made of. PIL does this in C and comes with
+    picamera2; the nearest-neighbour fallback is there so a stripped-down
+    install degrades rather than crashes.
+    """
+    try:
+        from PIL import Image
+    except ImportError:  # pragma: no cover - PIL ships with picamera2
+        return resize_nn(img, out_w, out_h)
+    return np.asarray(Image.fromarray(img).resize((out_w, out_h), Image.BILINEAR))
+
+
+def tile_boxes(width: int, height: int, tiles: int, overlap: float,
+               zone: tuple[float, float, float, float]) -> list[tuple[int, int, int, int]]:
+    """The sweep's tile rectangles in pixels, left to right, top to bottom.
+
+    `tiles` is the grid dimension, so the list is `tiles * tiles` long. Each
+    rectangle is grown by `overlap` on every side and clipped to the zone, so a
+    cat sitting on a seam is whole in at least one tile. `zone` is
+    (x, y, w, h) in fractions of the frame: everything outside it is never
+    looked at, which is how you keep the sweep short.
+    """
+    zx, zy, zw, zh = zone
+    x0, y0 = zx * width, zy * height
+    zone_w, zone_h = zw * width, zh * height
+    step_x, step_y = zone_w / tiles, zone_h / tiles
+    pad_x, pad_y = step_x * overlap, step_y * overlap
+    boxes = []
+    for row in range(tiles):
+        for col in range(tiles):
+            left = max(x0, x0 + col * step_x - pad_x)
+            top = max(y0, y0 + row * step_y - pad_y)
+            right = min(x0 + zone_w, x0 + (col + 1) * step_x + pad_x)
+            bottom = min(y0 + zone_h, y0 + (row + 1) * step_y + pad_y)
+            boxes.append((int(left), int(top), int(right), int(bottom)))
+    return boxes
+
+
+def zone_box(width: int, height: int, zone: tuple[float, float, float, float]):
+    """The whole zone as one rectangle, for the periodic wide look."""
+    zx, zy, zw, zh = zone
+    return (int(zx * width), int(zy * height),
+            int((zx + zw) * width), int((zy + zh) * height))
 
 
 def load_labels(path: str | Path) -> list[str]:
@@ -192,8 +261,17 @@ class Detector:
         self._thread: threading.Thread | None = None
         self._state_lock = threading.Lock()
 
-        self._detections: list[Detection] = []
+        # Detections carry the time they were seen: a tile sweep only looks at
+        # one patch per tick, so without an expiry the overlay would blink out
+        # the moment the sweep moved on from her.
+        self._seen: list[tuple[float, Detection]] = []
         self._present = False
+        self._sweep = 0          # position in the tile sequence
+        self._ticks = 0          # ticks since start, for the periodic wide look
+        self._frame = None       # cached full-resolution frame
+        self._frame_at = 0.0
+        self._tiles = max(0, config.VISION_TILES)
+        self._zone = config.vision_zone()
         self._last_hit = 0.0
         self._last_notify = 0.0
         self._last_infer_ms = 0.0
@@ -225,12 +303,29 @@ class Detector:
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="vision", daemon=True)
         self._thread.start()
-        log.info(
-            "Vision started: %s at %.1f fps, looking for %s",
-            config.VISION_MODEL.name,
-            config.VISION_FPS,
-            ", ".join(sorted(self._wanted)) or "anything",
-        )
+        if self._tiles:
+            boxes = self._tiles * self._tiles
+            log.info(
+                "Vision started: %s, %dx%d tile sweep at %.1f/s (%.0fs per pass), looking for %s",
+                config.VISION_MODEL.name, self._tiles, self._tiles, config.VISION_FPS,
+                boxes / max(0.1, config.VISION_FPS),
+                ", ".join(sorted(self._wanted)) or "anything",
+            )
+            from lillycam.settings import stream
+
+            if stream.width < _MIN_TILED_WIDTH:
+                log.warning(
+                    "Tiled scanning needs a stream at least %dpx wide to keep enough "
+                    "detail in each tile; this one is %dpx, so a distant cat will still "
+                    "be missed. Pick a sharper stream preset in Settings.",
+                    _MIN_TILED_WIDTH, stream.width,
+                )
+        else:
+            log.info(
+                "Vision started: %s at %.1f fps, whole frame, looking for %s",
+                config.VISION_MODEL.name, config.VISION_FPS,
+                ", ".join(sorted(self._wanted)) or "anything",
+            )
 
     def stop(self) -> None:
         """Stop the detection thread."""
@@ -275,12 +370,17 @@ class Detector:
                 "running": self._thread is not None and self._thread.is_alive(),
                 "present": self._present,
                 "seen_ago": round(seen_ago, 1) if seen_ago is not None else None,
-                "detections": [d.as_dict() for d in self._detections],
+                "detections": [d.as_dict() for d in self._live_locked()],
                 "infer_ms": round(self._last_infer_ms),
                 "can_track": self._tracker is not None,
                 "tracking": bool(self._tracker and self._tracker.enabled),
                 "error": self._error,
             }
+
+    def _live_locked(self) -> list[Detection]:
+        """Detections still worth drawing. Caller holds the state lock."""
+        cutoff = time.monotonic() - config.VISION_PRESENCE_HOLD
+        return [d for at, d in self._seen if at >= cutoff]
 
     # --- thread ---
 
@@ -300,20 +400,28 @@ class Detector:
         if not self._camera.is_streaming:
             self._forget()  # nothing to see while the camera naps
             return
-        size = self._camera.lores_size
-        frame = self._camera.capture_lores()
-        if frame is None or size is None:
+
+        rgb = self._source_frame()
+        if rgb is None:
+            return
+        height, width = rgb.shape[:2]
+        crop = self._next_crop(width, height)
+        x0, y0, x1, y1 = crop
+        if x1 - x0 < 8 or y1 - y0 < 8:
             return
 
         t0 = time.monotonic()
-        rgb = yuv420_to_rgb(frame, size[0], size[1])
-        dets = self._infer(rgb)
+        dets = self._infer(rgb[y0:y1, x0:x1])
         infer_ms = (time.monotonic() - t0) * 1000
+        # _infer works in the crop's own coordinates; the UI wants the frame's.
+        dets = [_to_frame(d, crop, width, height) for d in dets]
 
         now = time.monotonic()
         arrived = None
         with self._state_lock:
-            self._detections = dets
+            cutoff = now - config.VISION_PRESENCE_HOLD
+            self._seen = [(at, d) for at, d in self._seen if at >= cutoff]
+            self._seen.extend((now, d) for d in dets)
             self._last_infer_ms = infer_ms
             self._error = None
             if dets:
@@ -328,14 +436,53 @@ class Detector:
 
         if arrived is not None and self._on_arrival is not None:
             self._fire_arrival(arrived)
-        if dets and self._tracker is not None:
+        # Not while sweeping: a pass takes tens of seconds, so any correction
+        # would be chasing where she was, not where she is.
+        if dets and self._tracker is not None and not self._tiles:
             self._tracker.update(dets[0])
+
+    def _source_frame(self):
+        """The frame to inspect, cached across several tiles.
+
+        Tiling reads the main stream because tiles must carry native detail.
+        A capture costs about 55ms, so it is reused for a couple of seconds
+        rather than grabbed once per tile.
+        """
+        if not self._tiles:
+            size = self._camera.lores_size
+            buf = self._camera.capture_lores()
+            if buf is None or size is None:
+                return None
+            return yuv420_to_rgb(buf, size[0], size[1])
+
+        now = time.monotonic()
+        if self._frame is None or (now - self._frame_at) > _FRAME_MAX_AGE:
+            frame = self._camera.capture_main()
+            if frame is None:
+                return None
+            self._frame, self._frame_at = frame, now
+        return self._frame
+
+    def _next_crop(self, width: int, height: int) -> tuple[int, int, int, int]:
+        """The region to inspect this tick, walking the sweep."""
+        if not self._tiles:
+            return (0, 0, width, height)
+        self._ticks += 1
+        # Every so often look at the whole zone instead of a tile, so a cat
+        # close to the camera is found without waiting for the sweep.
+        if config.VISION_WIDE_EVERY and self._ticks % config.VISION_WIDE_EVERY == 0:
+            return zone_box(width, height, self._zone)
+        boxes = tile_boxes(width, height, self._tiles, config.VISION_TILE_OVERLAP, self._zone)
+        crop = boxes[self._sweep % len(boxes)]
+        self._sweep = (self._sweep + 1) % len(boxes)
+        return crop
 
     def _forget(self) -> None:
         """Drop detection state when the camera is off."""
+        self._frame = None
         with self._state_lock:
-            if self._detections or self._present:
-                self._detections = []
+            if self._seen or self._present:
+                self._seen = []
                 self._present = False
 
     def _fire_arrival(self, det: Detection) -> None:
@@ -373,7 +520,7 @@ class Detector:
     def _infer(self, rgb: np.ndarray) -> list[Detection]:
         """Run the model over one RGB frame and return the wanted detections."""
         w, h = self._input_size
-        tensor = resize_nn(rgb, w, h)
+        tensor = resize(rgb, w, h)
         if self._input_dtype == np.float32:
             tensor = (tensor.astype(np.float32) - 127.5) / 127.5
         tensor = np.expand_dims(tensor.astype(self._input_dtype), axis=0)

@@ -48,12 +48,12 @@ _MODEL_DEFAULTS: dict[str, dict[str, object]] = {
     "standard": {
         "STREAM_WIDTH": 640, "STREAM_HEIGHT": 480, "STREAM_FPS": 15, "OLED_FPS": 6,
         "STREAM_QUALITY": 70,
-        "VISION_FPS": 1.0,
+        "VISION_FPS": 1.0, "VISION_TILES": 0,
     },
     "pro": {
         "STREAM_WIDTH": 1280, "STREAM_HEIGHT": 720, "STREAM_FPS": 30, "OLED_FPS": 12,
         "STREAM_QUALITY": 80,
-        "VISION_FPS": 3.0,
+        "VISION_FPS": 3.0, "VISION_TILES": 9,
     },
 }
 
@@ -198,8 +198,43 @@ VISION_MODEL: Path = Path(
 # that the standard TFLite/Coral detection models are trained against.
 VISION_LABELS: str = _str("VISION_LABELS", "")
 VISION_FPS: float = _float("VISION_FPS", _model_default("VISION_FPS", 1.0))  # inferences per second
+
+# --- Tiled scanning ---
+# A 300x300 detector only reports a subject filling roughly 40% of what it is
+# shown, so a cat across a room is invisible to it however the model is tuned
+# (measured: no resolution and no off-the-shelf model finds one at 6% of frame
+# width). The way round it is to show the model small pieces of a big frame:
+# the sweep walks a VISION_TILES x VISION_TILES grid, one tile per tick, each
+# cropped from the full-resolution stream. Higher finds smaller cats and takes
+# proportionally longer to come round again. 0 disables tiling and inspects the
+# whole frame each tick, which is right when the cat is close to the camera.
+VISION_TILES: int = _int("VISION_TILES", _model_default("VISION_TILES", 0))
+# Tiles overlap by this fraction so a cat on a seam is still whole in one of them.
+VISION_TILE_OVERLAP: float = _float("VISION_TILE_OVERLAP", 0.25)
+# Every Nth tick inspects the whole zone instead of a tile, so a cat close to
+# the camera is found promptly rather than waiting for the sweep to reach her.
+VISION_WIDE_EVERY: int = _int("VISION_WIDE_EVERY", 10)
+# Where she can actually appear, as x,y,width,height fractions of the frame.
+# Trimming out ceiling and walls cuts the sweep time proportionally.
+VISION_ZONE: str = _str("VISION_ZONE", "0,0,1,1")
+
+
+def vision_zone() -> tuple[float, float, float, float]:
+    """VISION_ZONE parsed and clamped to the frame, falling back to all of it."""
+    try:
+        x, y, w, h = (float(v) for v in VISION_ZONE.split(","))
+    except (ValueError, TypeError):
+        return (0.0, 0.0, 1.0, 1.0)
+    x = min(max(x, 0.0), 1.0)
+    y = min(max(y, 0.0), 1.0)
+    return (x, y, min(max(w, 0.01), 1.0 - x), min(max(h, 0.01), 1.0 - y))
 VISION_THRESHOLD: float = _float("VISION_THRESHOLD", 0.45)  # min detection score
-VISION_CLASSES: str = _str("VISION_CLASSES", "cat")  # comma-separated label names to look for
+# Comma-separated label names to look for. "dog" is in the default deliberately:
+# this model labels a cat as a dog constantly (measured on a real frame, the top
+# box over the cat was "dog" at 0.66 with no "cat" box at all). On a camera whose
+# only animal is your cat, accepting both costs nothing and roughly doubles what
+# it catches.
+VISION_CLASSES: str = _str("VISION_CLASSES", "cat,dog")
 # The detector's own small stream. Height 0 derives it from the main stream's
 # aspect ratio, which is what you want: a 4:3 lores taken off a 16:9 stream is
 # squeezed horizontally, and a squeezed cat looks less like a cat to the model.

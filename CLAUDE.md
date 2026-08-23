@@ -182,6 +182,23 @@ Summary by subsystem:
   `get_frame(last_seq)` returns `(seq, jpeg)`, so `/stream` never re-sends a frame the client
   already has (which read as stutter). `stop_stream()` wakes every waiter so generators exit
   promptly instead of hanging for the condition timeout.
+- **The detector is shown tiles, not the frame** (measured, do not undo): a 300x300 SSD detector
+  only reports a subject filling roughly 40% of what it is shown, and the camera here sees the cat
+  at about 6% of frame width. That is not fixable by tuning or by a better model: EfficientDet-Lite
+  0/1/2/3 up to 512x512 all failed on the same frame, and a cat-only model cannot help because
+  class filtering happens after detection. Pasting the cat on a blank background still failed below
+  40%, so it is resolution, not competition for the ten output boxes. `VISION_TILES` sweeps a grid
+  one tile per tick, each cropped at native resolution from the main stream (`capture_main`), which
+  finds her at 0.66. Tiles must come from a stream >= 1600px wide: cropping them from a 1280px
+  frame detects nothing. A pass takes `tiles^2 / VISION_FPS` seconds, so this suits notifications
+  and nothing live, and servo tracking is disabled while tiling.
+- **Resize bilinear, never nearest** (measured): `resize()` uses PIL bilinear. The original
+  nearest-neighbour version cost detections outright, not just accuracy: the same cat scored 0.66
+  bilinear and was not detected at all nearest, because dropping pixels aliases away the fine
+  detail a small subject is made of.
+- **`dog` is in `VISION_CLASSES` by default**: this model labels a cat as a dog constantly (on a
+  real frame the top box over the cat was "dog" 0.66 with no "cat" box at all). On a camera whose
+  only animal is the user's cat, a dog box is her.
 - **Cat recognition is a passenger**: `lillycam/vision.py` runs a quantized SSD MobileNet TFLite
   model on a separate small `lores` ISP stream (never on decoded JPEGs) in a background thread at
   `VISION_FPS`. The model is not vendored (see `docs/vision.md`); the TFLite runtime is resolved
