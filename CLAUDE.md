@@ -78,6 +78,16 @@ Summary by subsystem:
   Bandwidth is the one real cost, and the answer to that is the adjustable-quality UI, not a
   codec change. H.264 **is** the right choice for the event-clip recording on the roadmap:
   that is a file, not a live stream, so `<video>` plays it with no extra machinery.
+- **Field of view is never traded away** (explicit user priority): the wide angle matters more
+  than resolution, frame rate, or even correct geometry. Two places could quietly cost it, and
+  both are handled. (1) Sensor modes: cameras publish cropped modes next to full-frame ones (the
+  IMX708's 1536x864 mode reads only the middle 3072x1728 of the array), and picamera2 left to
+  itself can land on one, so `Camera.widest_sensor_mode()` filters to modes seeing the whole
+  sensor and takes the smallest that covers the output. `STREAM_RAW_*` default to 0 = auto;
+  set both only to pin a mode. (2) The web UI: the viewport used to be a fixed 4:3 box with
+  `object-fit: cover`, which center-cropped a 16:9 stream. It is now `contain` with the box
+  following the frame (`--vp-aspect`, set from `naturalWidth/naturalHeight`). Every stream preset
+  is a straight scale of the sensor's own aspect (4:3 IMX219, 16:9 IMX708), never a crop of it.
 - **Stream settings are runtime, not boot-time**: resolution, fps and quality are the knobs worth
   reaching for over a phone connection, so `lillycam/settings.py` holds them live and the web UI
   changes them via per-model presets. Applying one restarts the stream (about a second of black)

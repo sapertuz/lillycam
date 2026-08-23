@@ -122,12 +122,51 @@ class Camera:
                 " (+lores for vision)" if self._want_lores else "",
             )
 
+    @staticmethod
+    def widest_sensor_mode(modes: list[dict], want: tuple[int, int]) -> tuple[int, int] | None:
+        """Pick the sensor mode with the largest field of view.
+
+        Sensors publish cropped modes alongside full-frame ones (the IMX708's
+        1536x864 mode reads only the middle 3072x1728 of the array), and left to
+        itself picamera2 can land on one, quietly costing the wide angle. So:
+        keep only the modes that see the whole sensor, then take the smallest of
+        those that still covers the requested output, to save scaling work.
+
+        Returns the mode size, or None when there is nothing to choose from.
+        """
+        def fov(mode: dict) -> int:
+            crop = mode.get("crop_limits") or (0, 0, 0, 0)
+            return int(crop[2]) * int(crop[3])
+
+        usable = [m for m in modes if m.get("size")]
+        if not usable:
+            return None
+        widest = max(fov(m) for m in usable)
+        full = [m for m in usable if fov(m) == widest]
+        area = lambda m: m["size"][0] * m["size"][1]  # noqa: E731
+        covers = [m for m in full if m["size"][0] >= want[0] and m["size"][1] >= want[1]]
+        pick = min(covers, key=area) if covers else max(full, key=area)
+        return (int(pick["size"][0]), int(pick["size"][1]))
+
+    def _raw_size(self, cam, want: tuple[int, int]) -> tuple[int, int] | None:
+        """The sensor mode to ask for: the configured one, else the widest."""
+        if config.STREAM_RAW_WIDTH and config.STREAM_RAW_HEIGHT:
+            return (config.STREAM_RAW_WIDTH, config.STREAM_RAW_HEIGHT)
+        try:
+            modes = cam.sensor_modes
+        except Exception as exc:
+            log.warning("Could not read sensor modes (%s); field of view may be cropped", exc)
+            return None
+        size = self.widest_sensor_mode(modes, want)
+        if size is not None:
+            log.info("Sensor mode %dx%d (widest field of view)", *size)
+        return size
+
     def _build_stream_config(self, cam):
         """Build the video configuration, degrading if the raw mode is rejected.
 
-        The raw hint pins a wide sensor mode so `ScalerCrop` has the full field of
-        view to zoom into. Sensors differ (IMX219 vs IMX708), so a rejected mode
-        falls back to letting picamera2 pick one.
+        The raw hint pins the widest sensor mode so the stream keeps the full
+        field of view and `ScalerCrop` has all of it to zoom into.
         """
         main = {"size": (stream_settings.width, stream_settings.height)}
         controls = {"FrameRate": stream_settings.fps}
@@ -142,19 +181,19 @@ class Camera:
                 ),
                 "format": "YUV420",
             }
-        raw = {"size": (config.STREAM_RAW_WIDTH, config.STREAM_RAW_HEIGHT)}
-        try:
-            return cam.create_video_configuration(
-                main=main, lores=lores, raw=raw, controls=controls
-            )
-        except Exception as exc:
-            log.warning(
-                "Raw sensor mode %dx%d rejected (%s); letting picamera2 choose",
-                config.STREAM_RAW_WIDTH,
-                config.STREAM_RAW_HEIGHT,
-                exc,
-            )
-            return cam.create_video_configuration(main=main, lores=lores, controls=controls)
+        raw_size = self._raw_size(cam, main["size"])
+        if raw_size is not None:
+            try:
+                return cam.create_video_configuration(
+                    main=main, lores=lores, raw={"size": raw_size}, controls=controls
+                )
+            except Exception as exc:
+                log.warning(
+                    "Sensor mode %dx%d rejected (%s); picamera2 will choose one and "
+                    "the field of view may be narrower than the sensor allows",
+                    raw_size[0], raw_size[1], exc,
+                )
+        return cam.create_video_configuration(main=main, lores=lores, controls=controls)
 
     @property
     def lores_size(self) -> tuple[int, int] | None:

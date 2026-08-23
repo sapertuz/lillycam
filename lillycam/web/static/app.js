@@ -132,7 +132,25 @@ function renderCam() {
 
 // Browsers fire "load" once per part of a multipart stream, so it doubles as a
 // frame heartbeat. Not all of them do, hence the lastFrameAt guard below.
-streamImg.addEventListener("load", () => { lastFrameAt = Date.now(); });
+streamImg.addEventListener("load", () => {
+  lastFrameAt = Date.now();
+  fitViewportToFrame();
+});
+
+// Reshape the viewport to whatever the camera is actually sending. The Zero W's
+// IMX219 is 4:3 and the Pro's IMX708 is 16:9, and cropping either one to a
+// fixed box would throw away exactly the wide angle we went to the trouble of
+// keeping at the sensor.
+let vpAspect = 0;
+function fitViewportToFrame() {
+  const w = streamImg.naturalWidth, h = streamImg.naturalHeight;
+  if (!w || !h) return;
+  const a = w / h;
+  if (Math.abs(a - vpAspect) < 0.001) return;
+  vpAspect = a;
+  document.querySelector(".viewport").style.setProperty("--vp-aspect", `${w} / ${h}`);
+  drawDetections();  // the overlay is positioned in feed pixels, so re-place it
+}
 streamImg.addEventListener("error", scheduleReconnect);
 
 function scheduleReconnect() {
@@ -443,12 +461,13 @@ zoomOutBtn.addEventListener("click", () => {
   else sendZoom(z);
 });
 
-// The feed is object-fit:cover, so some of it is cropped away. Map element
-// pixels to frame coordinates the same way the browser lays the image out.
+// The feed is object-fit:contain, so it is letterboxed rather than cropped.
+// Map element pixels to frame coordinates the same way the browser lays it out.
+// (The viewport tracks the frame aspect, so in practice the bars are zero.)
 function feedRect() {
   const cw = streamImg.clientWidth, ch = streamImg.clientHeight;
   const nw = streamImg.naturalWidth || 4, nh = streamImg.naturalHeight || 3;
-  const scale = Math.max(cw / nw, ch / nh);
+  const scale = Math.min(cw / nw, ch / nh);
   const w = nw * scale, h = nh * scale;
   return { left: (cw - w) / 2, top: (ch - h) / 2, w, h };
 }

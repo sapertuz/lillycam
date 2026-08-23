@@ -48,15 +48,11 @@ _MODEL_DEFAULTS: dict[str, dict[str, object]] = {
     "standard": {
         "STREAM_WIDTH": 640, "STREAM_HEIGHT": 480, "STREAM_FPS": 15, "OLED_FPS": 6,
         "STREAM_QUALITY": 70,
-        # IMX219 binned mode: the widest sensor mode, so digital zoom has room to crop.
-        "STREAM_RAW_WIDTH": 1640, "STREAM_RAW_HEIGHT": 1232,
         "VISION_FPS": 1.0,
     },
     "pro": {
         "STREAM_WIDTH": 1280, "STREAM_HEIGHT": 720, "STREAM_FPS": 30, "OLED_FPS": 12,
         "STREAM_QUALITY": 80,
-        # IMX708 binned mode (Camera Module 3).
-        "STREAM_RAW_WIDTH": 2304, "STREAM_RAW_HEIGHT": 1296,
         "VISION_FPS": 3.0,
     },
 }
@@ -67,9 +63,10 @@ def _model_default(key: str, fallback):
     return _MODEL_DEFAULTS.get(LILLYCAM_MODEL, {}).get(key, fallback)
 
 
-# Stream presets offered in the web UI, per model. The middle one is the
-# default and matches STREAM_* above. Aspect ratio follows the sensor
-# (standard 4:3 IMX219, pro 16:9 IMX708) so digital zoom never distorts.
+# Stream presets offered in the web UI, per model. The middle one is the default
+# and matches STREAM_* above. Every preset is a straight scale of the sensor's
+# own full-frame aspect (IMX219 is 4:3, IMX708 is 16:9), never a crop of it:
+# resolution should trade detail against bandwidth, never against field of view.
 STREAM_PRESETS: dict[str, list[dict]] = {
     "standard": [
         {"key": "smooth", "label": "Smooth", "width": 480, "height": 360, "fps": 20, "quality": 60},
@@ -77,7 +74,7 @@ STREAM_PRESETS: dict[str, list[dict]] = {
         {"key": "sharp", "label": "Sharp", "width": 800, "height": 600, "fps": 10, "quality": 80},
     ],
     "pro": [
-        {"key": "smooth", "label": "Smooth", "width": 854, "height": 480, "fps": 30, "quality": 65},
+        {"key": "smooth", "label": "Smooth", "width": 1024, "height": 576, "fps": 30, "quality": 65},
         {"key": "balanced", "label": "Balanced", "width": 1280, "height": 720, "fps": 30, "quality": 80},
         {"key": "sharp", "label": "Sharp", "width": 1920, "height": 1080, "fps": 15, "quality": 85},
     ],
@@ -101,10 +98,13 @@ STREAM_WIDTH: int = _int("STREAM_WIDTH", _model_default("STREAM_WIDTH", 640))
 STREAM_HEIGHT: int = _int("STREAM_HEIGHT", _model_default("STREAM_HEIGHT", 480))
 STREAM_FPS: int = _int("STREAM_FPS", _model_default("STREAM_FPS", 15))
 STREAM_QUALITY: int = _int("STREAM_QUALITY", _model_default("STREAM_QUALITY", 70))  # MJPEG quality 1-95
-# Sensor mode requested for the stream. A wide raw mode keeps the full field of
-# view available to ScalerCrop, which is what digital zoom crops into.
-STREAM_RAW_WIDTH: int = _int("STREAM_RAW_WIDTH", _model_default("STREAM_RAW_WIDTH", 1640))
-STREAM_RAW_HEIGHT: int = _int("STREAM_RAW_HEIGHT", _model_default("STREAM_RAW_HEIGHT", 1232))
+# Sensor mode requested for the stream. 0 means "ask the camera and take the
+# widest field of view it offers", which is what you almost always want: sensors
+# publish cropped modes too (the IMX708 1536x864 mode sees only the middle
+# 3072x1728 of the array) and picking a stream size can otherwise land on one
+# and silently throw away the wide angle. Set both to pin a specific mode.
+STREAM_RAW_WIDTH: int = _int("STREAM_RAW_WIDTH", 0)
+STREAM_RAW_HEIGHT: int = _int("STREAM_RAW_HEIGHT", 0)
 STILL_WIDTH: int = _int("STILL_WIDTH", 3280)
 STILL_HEIGHT: int = _int("STILL_HEIGHT", 2464)
 CAPTURE_DIR: Path = Path(_str("CAPTURE_DIR", str(Path.home() / "captures")))

@@ -20,7 +20,7 @@ surround. The mic has a paw print. The corner pieces are fish.
 
 - **Live video** — 640x480 @ 15fps MJPEG stream via Flask, up to 1280x720 @ 30fps on Pro (off by default at boot; wake it from the web UI). The feed reconnects itself after a stall and drops the connection while the tab is in the background
 - **Digital zoom** — up to 4x, cropped on the sensor so the zoomed frame keeps full resolution. Pinch, double-tap, drag to pan, or use the +/- control on the live view
-- **Adjustable stream** — Smooth / Balanced / Sharp presets in the web UI change resolution, frame rate and quality without touching `.env`; the choice sticks across restarts
+- **Adjustable stream** — Smooth / Balanced / Sharp presets in the web UI change resolution, frame rate and quality without touching `.env`; the choice sticks across restarts. Every preset is a scale of the sensor's full frame, so changing it never costs field of view, and the live view reshapes to whatever the camera sends rather than cropping it
 - **Cat recognition (Pro only)** — optional TFLite detector that boxes Lilly on the live view, alerts you when she shows up, and can pan the base to follow her ([docs/vision.md](docs/vision.md))
 - **Treat dispensing** — 28BYJ-48 5V stepper motor with a cylindrical funnel insert
 - **Base rotation** — SG90 servo for panning the whole unit
@@ -46,7 +46,8 @@ any setting can still be overridden):
 | Computer | Pi Zero W v1.1 | Pi Zero 2 W |
 | Camera | Camera Module v2 (IMX219) | Camera Module 3 (IMX708) |
 | Stream default | 640x480 @ 15fps | 1280x720 @ 30fps |
-| Stream presets | 480x360@20 / 640x480@15 / 800x600@10 | 854x480@30 / 1280x720@30 / 1920x1080@15 |
+| Sensor field of view | 4:3 (3280x2464) | 16:9 (4608x2592) |
+| Stream presets | 480x360@20 / 640x480@15 / 800x600@10 | 1024x576@30 / 1280x720@30 / 1920x1080@15 |
 | OLED animation | 6 fps | 12 fps |
 | Cat recognition | not available | optional ([docs/vision.md](docs/vision.md)) |
 

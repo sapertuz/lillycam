@@ -3,7 +3,7 @@
 import pytest
 
 from lillycam import config
-from lillycam.camera import clamp_center, crop_rect
+from lillycam.camera import Camera, clamp_center, crop_rect
 
 FULL = (0, 0, 3280, 2464)  # IMX219 full sensor rectangle
 
@@ -82,3 +82,67 @@ def test_the_reported_centre_matches_the_crop_that_lands_on_the_sensor():
             x, _, w, _ = crop_rect(FULL, zoom, asked, 0.5)
             actual = (x + w / 2 - FULL[0]) / FULL[2]
             assert clamp_center(zoom, asked) == pytest.approx(actual, abs=0.002), (zoom, asked)
+
+
+# --- sensor mode selection: never trade field of view for resolution ---
+
+# The real mode list from a Camera Module 3, read off the Pi with
+# `rpicam-hello --list-cameras`. The first mode sees only the middle of the
+# sensor, which is exactly the trap this picks its way around.
+IMX708_MODES = [
+    {"size": (1536, 864), "crop_limits": (768, 432, 3072, 1728), "fps": 120.13},
+    {"size": (2304, 1296), "crop_limits": (0, 0, 4608, 2592), "fps": 56.03},
+    {"size": (4608, 2592), "crop_limits": (0, 0, 4608, 2592), "fps": 14.35},
+]
+
+# Camera Module 2. Every mode here is 4:3, but two of them are cropped.
+IMX219_MODES = [
+    {"size": (640, 480), "crop_limits": (1000, 752, 1280, 960), "fps": 206.65},
+    {"size": (1640, 1232), "crop_limits": (0, 0, 3280, 2464), "fps": 41.85},
+    {"size": (1920, 1080), "crop_limits": (680, 692, 1920, 1080), "fps": 47.57},
+    {"size": (3280, 2464), "crop_limits": (0, 0, 3280, 2464), "fps": 21.19},
+]
+
+
+def test_the_cropped_imx708_mode_is_never_chosen():
+    """1536x864 is fast and big enough for 720p, but sees 2/3 of the sensor."""
+    assert Camera.widest_sensor_mode(IMX708_MODES, (1280, 720)) == (2304, 1296)
+
+
+def test_a_full_frame_mode_is_chosen_even_for_a_tiny_stream():
+    """A small stream must still be a scale of the whole sensor, not a crop."""
+    assert Camera.widest_sensor_mode(IMX708_MODES, (640, 360)) == (2304, 1296)
+
+
+def test_the_smallest_sufficient_full_frame_mode_wins():
+    """No point reading 4608x2592 to produce a 720p stream."""
+    assert Camera.widest_sensor_mode(IMX708_MODES, (2304, 1296)) == (2304, 1296)
+
+
+def test_a_stream_larger_than_any_mode_takes_the_biggest():
+    assert Camera.widest_sensor_mode(IMX708_MODES, (5000, 3000)) == (4608, 2592)
+
+
+def test_imx219_avoids_its_cropped_modes_too():
+    """The 1920x1080 mode is a centre crop, so 720p must come off 1640x1232."""
+    assert Camera.widest_sensor_mode(IMX219_MODES, (1280, 720)) == (1640, 1232)
+    assert Camera.widest_sensor_mode(IMX219_MODES, (640, 480)) == (1640, 1232)
+
+
+def test_the_chosen_mode_keeps_the_sensor_aspect():
+    """A full-frame mode is a scale of the array, so the aspect must match."""
+    for modes, aspect in ((IMX708_MODES, 16 / 9), (IMX219_MODES, 4 / 3)):
+        w, h = Camera.widest_sensor_mode(modes, (800, 600))
+        assert w / h == pytest.approx(aspect, abs=0.01)
+
+
+def test_no_modes_means_no_opinion():
+    """An unknown camera falls through to picamera2's own choice."""
+    assert Camera.widest_sensor_mode([], (640, 480)) is None
+    assert Camera.widest_sensor_mode([{"fps": 30}], (640, 480)) is None
+
+
+def test_missing_crop_limits_do_not_crash():
+    """Not every backend reports crop_limits; still pick something sane."""
+    modes = [{"size": (640, 480)}, {"size": (1640, 1232)}]
+    assert Camera.widest_sensor_mode(modes, (640, 480)) == (640, 480)
