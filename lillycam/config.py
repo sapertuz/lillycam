@@ -116,7 +116,12 @@ CAPTURE_DIR: Path = Path(_str("CAPTURE_DIR", str(Path.home() / "captures")))
 # --- Zoom ---
 # Digital zoom crops the sensor readout (ScalerCrop) rather than scaling in the
 # browser, so the streamed frame keeps its full pixel budget on the cropped area.
-ZOOM_MAX: float = _float("ZOOM_MAX", 4.0)
+# 8x, not 4x, because detection needs it. This model only reports a subject
+# occupying roughly 40% of the frame width or more (measured), and a cat across
+# a room is nowhere near that: 4x was not enough to close the gap. The sensor
+# has the pixels (a 4608-wide array still gives a 576px crop at 8x), though the
+# live view does get soft at the top of the range.
+ZOOM_MAX: float = _float("ZOOM_MAX", 8.0)
 
 # --- Stepper ---
 STEPPER_STEPS_PER_DISPENSE: int = _int("STEPPER_STEPS_PER_DISPENSE", 700)  # 28BYJ-48: 2048 full-steps/rev

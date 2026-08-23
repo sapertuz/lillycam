@@ -181,3 +181,12 @@ def test_sensor_crop_survives_a_camera_that_raises():
             raise RuntimeError("no camera")
 
     assert Camera._sensor_crop(Boom()) is None
+
+
+def test_zoom_max_reaches_what_detection_needs():
+    """Cat recognition needs the subject at ~40% of frame width (measured).
+
+    A cat across a room is a few percent, so the zoom ceiling has to be able to
+    close that gap or the feature cannot work at any other setting.
+    """
+    assert config.ZOOM_MAX >= 6.5

@@ -102,8 +102,10 @@ python examples/test_vision.py --seconds 30 --all --threshold 0.3
 
 **Testing without a cooperative cat.** Hold a photo of a cat on a phone or
 tablet screen in front of the camera. The model detects a pictured cat as
-readily as a real one. Fill a decent part of the frame, avoid glare, and if
-nothing fires drop `VISION_THRESHOLD` to about 0.35. Running with `--all` is
+readily as a real one, but mind the 40% rule above: a tablet held across the
+room is about 6% of the frame and will never be found. Hold it close enough to
+fill a good part of the view, avoid glare, and if nothing fires drop
+`VISION_THRESHOLD` to about 0.35. Running with `--all` is
 the quickest way to confirm the whole pipeline is alive: pointed at a room it
 should report furniture and people, and a coherent list is proof the frame
 conversion and the labels are both right.
@@ -127,8 +129,28 @@ There are only three answers, and this tells them apart:
 | `dog` (or `bear`, `teddy bear`) where the cat is | The model mislabelled her; add those to `VISION_CLASSES` |
 | Nothing near her at all | She is too small in frame. Zoom in: the detector reads the same crop the live view does, so zooming makes her bigger to the model too |
 
-That last one is the common case with a wide-angle lens. A 300x300 detector is
-poor at small objects, and a cat across the room is a small object.
+That last one is the common case with a wide-angle lens, and it is worth
+knowing how sharp the cliff is. Measured against this model, on a real living
+room scene:
+
+| Cat occupies (frame width) | Score |
+|---|---|
+| 30% or less | not reported at all |
+| 40% | 0.59 |
+| 50% | 0.55 |
+| 65% | 0.60 |
+
+**She needs to fill about 40% of the frame width.** Below that the model does
+not report her at a lower confidence, it does not report her at all: SSD
+MobileNet emits at most ten boxes per frame, and in a room with a couch, people,
+chairs and plants those ten slots are taken by big confident objects long before
+a small cat. More pixels do not help, and neither does slicing the frame into
+tiles: both were tried and neither found a cat occupying 6% of the width.
+
+So aim the camera at where she actually turns up, and use zoom. The detector
+reads the same sensor crop the live view does, so zooming in makes her bigger to
+the model too, which is why `ZOOM_MAX` is 8. A cat at the dispenser is close and
+large; a cat across the room is not going to be found however you tune it.
 
 `/vision/debug/frame.jpg` returns the exact frame the detector read, which is
 worth a look if you suspect the image itself rather than the model. It needs the
