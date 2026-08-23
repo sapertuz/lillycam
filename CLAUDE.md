@@ -189,9 +189,16 @@ Summary by subsystem:
   class filtering happens after detection. Pasting the cat on a blank background still failed below
   40%, so it is resolution, not competition for the ten output boxes. `VISION_TILES` sweeps a grid
   one tile per tick, each cropped at native resolution from the main stream (`capture_main`), which
-  finds her at 0.66. Tiles must come from a stream >= 1600px wide: cropping them from a 1280px
-  frame detects nothing. A pass takes `tiles^2 / VISION_FPS` seconds, so this suits notifications
-  and nothing live, and servo tracking is disabled while tiling.
+  finds her at 0.66. A pass takes `tiles^2 / VISION_FPS` seconds, so this suits notifications and
+  nothing live, and servo tracking is disabled while tiling.
+- **Detection quality is decoupled from stream quality**: tiles need a >=1600px source (from a
+  1280px frame nothing is detected), but the viewer must not have to watch that. While tiling the
+  stream roles swap: `main` is the sensor's widest full-frame mode (2304x1296 on IMX708), never
+  encoded and read only by the detector, and the MJPEG encoder is attached to `lores`, which
+  carries the chosen preset (`start_recording(..., name="lores")`). Measured: 1280x720 at a full
+  30fps alongside 2304px detection, 44% of one core. Both streams are YUV420 and only the tile
+  being inspected is converted (`yuv420_crop_to_rgb`), so a tick converts a few hundred pixels
+  instead of three megapixels.
 - **Resize bilinear, never nearest** (measured): `resize()` uses PIL bilinear. The original
   nearest-neighbour version cost detections outright, not just accuracy: the same cat scored 0.66
   bilinear and was not detected at all nearest, because dropping pixels aliases away the fine

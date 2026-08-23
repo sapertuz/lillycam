@@ -217,6 +217,11 @@ VISION_WIDE_EVERY: int = _int("VISION_WIDE_EVERY", 10)
 # Where she can actually appear, as x,y,width,height fractions of the frame.
 # Trimming out ceiling and walls cuts the sweep time proportionally.
 VISION_ZONE: str = _str("VISION_ZONE", "0,0,1,1")
+# Width the detector's frames are read at while tiling. 0 takes the sensor's
+# widest full-frame mode, which keeps the whole field of view and gives tiles
+# the native detail they need. This stream is never encoded, so raising it costs
+# memory and capture time, not stream quality.
+VISION_SOURCE_WIDTH: int = _int("VISION_SOURCE_WIDTH", 0)
 
 
 def vision_zone() -> tuple[float, float, float, float]:

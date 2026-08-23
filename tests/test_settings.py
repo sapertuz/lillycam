@@ -111,6 +111,8 @@ def test_presets_keep_the_sensor_aspect_ratio():
 class _FakePicam:
     """Records what picamera2 was asked to configure."""
 
+    sensor_modes = [{"size": (1640, 1232), "crop_limits": (0, 0, 3280, 2464)}]
+
     def __init__(self, reject_raw=False):
         self.reject_raw = reject_raw
         self.calls = []
@@ -224,3 +226,62 @@ def test_unknown_keys_in_a_saved_file_are_skipped(state_dir):
     p = Prefs()
     assert p.get("camera_sound") is False
     assert "gone" not in p.as_dict()
+
+
+# --- the detection stream must not cost the live view ---
+
+def test_tiling_streams_from_lores_and_detects_from_main(state_dir, monkeypatch):
+    """The viewer's preset drives lores; main is the big detection-only frame."""
+    from lillycam import settings as settings_mod
+    from lillycam.camera import Camera
+
+    live = settings_mod.StreamSettings()
+    live.apply(preset="balanced")
+    monkeypatch.setattr("lillycam.camera.stream_settings", live)
+    monkeypatch.setattr(config, "VISION_ENABLED", True)
+    monkeypatch.setattr(config, "VISION_TILES", 9)
+
+    cam = Camera()
+    fake = _FakePicam()
+    fake.sensor_modes = [
+        {"size": (1536, 864), "crop_limits": (768, 432, 3072, 1728)},
+        {"size": (2304, 1296), "crop_limits": (0, 0, 4608, 2592)},
+    ]
+    cfg = cam._build_stream_config(fake)
+    assert cfg["lores"]["size"] == (live.width, live.height)   # what you watch
+    assert cfg["main"]["size"] == (2304, 1296)                 # what it detects on
+    assert cfg["main"]["format"] == "YUV420"
+
+
+def test_the_detection_frame_never_shrinks_below_the_view(state_dir, monkeypatch):
+    """lores cannot exceed main, so a big preset must raise the detection frame."""
+    from lillycam import settings as settings_mod
+    from lillycam.camera import Camera
+
+    live = settings_mod.StreamSettings()
+    live.apply(width=2560, height=1440)
+    monkeypatch.setattr("lillycam.camera.stream_settings", live)
+    monkeypatch.setattr(config, "VISION_ENABLED", True)
+    monkeypatch.setattr(config, "VISION_TILES", 9)
+
+    fake = _FakePicam()
+    fake.sensor_modes = [{"size": (2304, 1296), "crop_limits": (0, 0, 4608, 2592)}]
+    cfg = Camera()._build_stream_config(fake)
+    assert cfg["main"]["size"][0] >= cfg["lores"]["size"][0]
+    assert cfg["main"]["size"][1] >= cfg["lores"]["size"][1]
+
+
+def test_without_tiling_the_encoder_keeps_the_main_stream(state_dir, monkeypatch):
+    """Only tiling swaps the roles; the plain setup is untouched."""
+    from lillycam import settings as settings_mod
+    from lillycam.camera import Camera
+
+    live = settings_mod.StreamSettings()
+    monkeypatch.setattr("lillycam.camera.stream_settings", live)
+    monkeypatch.setattr(config, "VISION_ENABLED", True)
+    monkeypatch.setattr(config, "VISION_TILES", 0)
+
+    cam = Camera()
+    cfg = cam._build_stream_config(_FakePicam())
+    assert cfg["main"]["size"] == (live.width, live.height)
+    assert cam._tiled is False

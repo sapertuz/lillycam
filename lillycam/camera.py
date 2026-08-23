@@ -94,10 +94,14 @@ class Camera:
         self._lores_size: tuple[int, int] | None = None
         self._zoom = 1.0
         self._center = (0.5, 0.5)
-        # A second, small stream for the detector. Requested only when vision is
-        # on and not tiling: a tiled sweep needs full-resolution crops, so it
-        # reads the main stream instead and the extra ISP stream would be waste.
-        self._want_lores = config.VISION_ENABLED and not config.VISION_TILES
+        # A tiled sweep needs full-resolution frames, but the live view should
+        # not have to pay for them. So when tiling, the roles swap: `main`
+        # becomes a big detection-only stream and the MJPEG encoder is attached
+        # to `lores`, which carries whatever the viewer actually asked for.
+        self._tiled = bool(config.VISION_ENABLED and config.VISION_TILES)
+        # Without tiling, `lores` is a small extra stream just for the detector.
+        self._want_lores = config.VISION_ENABLED and not self._tiled
+        self._detect_size: tuple[int, int] | None = None
 
     @property
     def is_streaming(self) -> bool:
@@ -130,7 +134,11 @@ class Camera:
             self._output = _StreamOutput()
             self._encoder = MJPEGEncoder()
             self._cam.options["quality"] = stream_settings.quality
-            self._cam.start_recording(self._encoder, FileOutput(self._output))
+            # name= picks which stream the encoder consumes. When tiling, that
+            # is lores; otherwise the encoder takes main as usual.
+            self._cam.start_recording(
+                self._encoder, FileOutput(self._output), name="lores" if self._tiled else None
+            )
             self._streaming = True
             self._apply_zoom()  # re-arm the crop the user had before a stop/start
             log.info(
@@ -168,6 +176,31 @@ class Camera:
         pick = min(covers, key=area) if covers else max(full, key=area)
         return (int(pick["size"][0]), int(pick["size"][1]))
 
+    def _detect_source(self, cam, view: tuple[int, int]) -> tuple[int, int]:
+        """Resolution the detector's frames are read at.
+
+        The sensor's widest full-frame mode by default: it keeps the whole
+        field of view and gives tiles enough native detail to resolve a distant
+        cat, which is the entire point of scanning. Capped by
+        VISION_SOURCE_WIDTH so memory stays bounded, and never smaller than the
+        streamed view, since lores cannot exceed main.
+        """
+        want = None
+        if config.VISION_SOURCE_WIDTH:
+            want = config.VISION_SOURCE_WIDTH
+        try:
+            mode = self.widest_sensor_mode(cam.sensor_modes, view)
+        except Exception as exc:
+            log.warning("Could not read sensor modes (%s); detecting at the view size", exc)
+            mode = None
+        size = mode or view
+        if want and size[0] > want:
+            size = (want, max(2, round(want * size[1] / size[0])) // 2 * 2)
+        # lores must fit inside main, and both need even sides for YUV420.
+        w = max(size[0], view[0]) // 2 * 2
+        h = max(size[1], view[1]) // 2 * 2
+        return (w, h)
+
     def _raw_size(self, cam, want: tuple[int, int]) -> tuple[int, int] | None:
         """The sensor mode to ask for: the configured one, else the widest."""
         if config.STREAM_RAW_WIDTH and config.STREAM_RAW_HEIGHT:
@@ -188,12 +221,20 @@ class Camera:
         The raw hint pins the widest sensor mode so the stream keeps the full
         field of view and `ScalerCrop` has all of it to zoom into.
         """
-        main = {"size": (stream_settings.width, stream_settings.height)}
+        view = (stream_settings.width, stream_settings.height)
         controls = {"FrameRate": stream_settings.fps}
-        lores = None
-        if self._want_lores:
-            lores = {"size": lores_size(main["size"]), "format": "YUV420"}
+        if self._tiled:
+            # main is the detector's frame and is never encoded; lores is what
+            # the viewer sees. The encoder wants YUV420, and so does the tile
+            # cropper, so both streams use it.
+            detect = self._detect_source(cam, view)
+            main = {"size": detect, "format": "YUV420"}
+            lores = {"size": view, "format": "YUV420"}
+        else:
+            main = {"size": view}
+            lores = {"size": lores_size(view), "format": "YUV420"} if self._want_lores else None
         raw_size = self._raw_size(cam, main["size"])
+        self._detect_size = main["size"] if self._tiled else None
         if raw_size is not None:
             try:
                 return cam.create_video_configuration(
@@ -302,6 +343,7 @@ class Camera:
             self._output = None
             self._encoder = None
             self._lores_size = None
+            self._detect_size = None
             log.info("Stream stopped")
 
     def restart(self) -> bool:
@@ -346,23 +388,31 @@ class Camera:
                 log.debug("lores capture failed: %s", exc)
                 return None
 
-    def capture_main(self):
-        """Grab the full-resolution stream frame as RGB, or None if unavailable.
+    def detect_width(self) -> int | None:
+        """Width the detector's frames are read at, once streaming."""
+        if self._tiled:
+            return self._detect_size[0] if self._detect_size else None
+        return self._lores_size[0] if self._lores_size else None
 
-        This is what the tiled detector crops from: tiles have to carry native
-        detail, and a frame downscaled first then cropped does not detect
-        (measured). Costs about 55ms for 1080p, so callers should cache it
-        across several tiles rather than grabbing one per inference.
+    def capture_detect(self):
+        """A frame for the detector as `(yuv420_buffer, width, height)`.
+
+        When tiling this is the big `main` stream, which is never encoded, so
+        reading it costs the live view nothing. Otherwise it is the small extra
+        `lores` stream. Either way the buffer is planar YUV420 and the caller
+        converts only the piece it needs.
         """
         with self._lock:
             if not self._streaming or self._cam is None:
                 return None
+            name = "main" if self._tiled else ("lores" if self._want_lores else None)
+            size = self._detect_size if self._tiled else self._lores_size
+            if name is None or size is None:
+                return None
             try:
-                # The video configuration's main stream is XBGR8888; the first
-                # three channels are RGB and the fourth is padding.
-                return self._cam.capture_array("main")[:, :, :3]
+                return (self._cam.capture_array(name), size[0], size[1])
             except Exception as exc:
-                log.debug("main capture failed: %s", exc)
+                log.debug("%s capture failed: %s", name, exc)
                 return None
 
     def capture_still(self) -> Path:

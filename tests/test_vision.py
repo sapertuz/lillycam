@@ -507,3 +507,45 @@ def test_dog_is_accepted_by_default():
     """This model labels a cat as a dog constantly; on this camera that is her."""
     assert "dog" in config.VISION_CLASSES
     assert "cat" in config.VISION_CLASSES
+
+
+# --- converting only the tile we are about to inspect ---
+
+def _yuv_frame(width, height, luma=90):
+    """A YUV420 buffer with neutral chroma and a bright square at (x, y)."""
+    buf = np.full((height * 3 // 2, width), 128, dtype=np.uint8)
+    buf[:height, :] = luma
+    return buf
+
+
+def test_cropping_yuv_matches_converting_then_cropping():
+    """The cheap path must agree with the obvious one, or tiles see wrong pixels."""
+    w, h = 64, 48
+    buf = _yuv_frame(w, h)
+    buf[10:20, 12:28] = 220          # a bright patch in the luma plane
+    box = (8, 8, 40, 32)
+    cheap = vision.yuv420_crop_to_rgb(buf, w, h, box)
+    whole = vision.yuv420_to_rgb(buf, w, h)[box[1]:box[3], box[0]:box[2]]
+    assert cheap.shape == whole.shape
+    assert np.array_equal(cheap, whole)
+
+
+def test_a_tile_crop_snaps_to_even_pixels():
+    """Chroma planes are half resolution, so odd offsets do not reshape."""
+    w, h = 64, 48
+    out = vision.yuv420_crop_to_rgb(_yuv_frame(w, h), w, h, (7, 9, 31, 33))
+    assert out.shape[0] % 2 == 0 and out.shape[1] % 2 == 0
+
+
+def test_a_degenerate_crop_still_returns_pixels():
+    w, h = 64, 48
+    out = vision.yuv420_crop_to_rgb(_yuv_frame(w, h), w, h, (10, 10, 10, 10))
+    assert out.shape[0] >= 2 and out.shape[1] >= 2
+
+
+def test_converting_a_tile_is_cheaper_than_the_whole_frame():
+    """A sweep converts one patch per tick; whole-frame conversion would dominate."""
+    w, h = 640, 480
+    buf = _yuv_frame(w, h)
+    tile = vision.yuv420_crop_to_rgb(buf, w, h, (0, 0, 64, 48))
+    assert tile.size * 50 < vision.yuv420_to_rgb(buf, w, h).size

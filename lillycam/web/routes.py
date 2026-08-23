@@ -255,12 +255,8 @@ def _version() -> str:
 def _vision_reason(detector) -> str | None:
     """Why cat recognition is unavailable or hobbled, when it is."""
     from lillycam import config
-    from lillycam.settings import stream
 
     if detector is not None:
-        if config.VISION_TILES and stream.width < 1600:
-            return (f"Scanning for a distant cat needs a sharper stream; this one is "
-                    f"{stream.width}px wide. Pick Sharp above.")
         return None
     if not config.VISION_ENABLED:
         return "Set VISION_ENABLED in .env and restart (see docs/vision.md)"

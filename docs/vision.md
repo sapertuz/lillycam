@@ -178,14 +178,32 @@ That is the default on the pro build. On the scene those measurements came from
 it finds a cat occupying 6% of the frame, scoring 0.66, and places her within
 half a percent of her true position.
 
-Two things it needs:
+### Detection does not cost you stream quality
 
-- **A stream at least 1600px wide.** Tiles must carry native detail; cropping
-  them from a 1280px frame detected nothing, from 1920px it did. Pick the Sharp
-  preset. The Settings panel says so if your stream is too small.
-- **Patience.** A full pass takes `tiles^2 / VISION_FPS` seconds. That is fine
-  for a "Lilly is here" alert and useless for anything live, which is why servo
-  tracking is switched off while tiling and the Settings toggle hides itself.
+Tiles must carry native detail (cropping them from a 1280px frame detects
+nothing, from 2304px it works), but that does not mean you have to watch a
+huge stream. While tiling, the two are separate streams off the same sensor:
+
+| | |
+|---|---|
+| `main` | The sensor's widest full-frame mode, 2304x1296 on a Camera Module 3. Never encoded, never sent anywhere. The detector crops its tiles from this. |
+| `lores` | Whatever preset you picked. This is what the MJPEG encoder reads and what you actually watch. |
+
+So you can stream Smooth or Balanced and still detect against a 2304px frame.
+Measured on a Zero 2 W: 1280x720 at a full 30fps, tiles 384x194, about 200ms
+per inference, 44% of one core, 54C.
+
+Reading a detection frame costs about 27ms and is reused across several tiles,
+and only the tile being inspected is converted out of YUV420, so a sweep
+converts a few hundred pixels rather than three megapixels per tick.
+
+`VISION_SOURCE_WIDTH` caps the detection frame if you want to trade detection
+range for memory. 0, the default, takes the sensor's widest full-frame mode.
+
+**Patience is the one real cost.** A full pass takes `tiles^2 / VISION_FPS`
+seconds. That is fine for a "Lilly is here" alert and useless for anything
+live, which is why servo tracking is switched off while tiling and the Settings
+toggle hides itself.
 
 `VISION_WIDE_EVERY` (default 10) makes every tenth tick look at the whole frame
 instead of a tile, so a cat close to the camera is still found promptly.

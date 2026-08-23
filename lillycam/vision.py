@@ -91,26 +91,59 @@ class Detection:
 
 # --- Frame conversion -------------------------------------------------------
 
-def yuv420_to_rgb(arr: np.ndarray, width: int, height: int) -> np.ndarray:
-    """Convert a planar YUV420 lores buffer to an RGB uint8 image.
+def yuv420_planes(arr: np.ndarray, width: int, height: int):
+    """Split a planar YUV420 buffer into its Y, U and V planes.
 
-    picamera2 hands back a `(height * 3 // 2, stride)` array: the luma plane,
-    then the half-resolution U and V planes. Doing the BT.601 conversion in
-    numpy avoids pulling OpenCV onto the Pi for one colour transform.
+    picamera2 hands back a `(height * 3 // 2, stride)` array: the luma plane at
+    full resolution, then the U and V planes at half in both directions.
     """
-    y = arr[:height, :width].astype(np.int32)
     quarter = height // 4
+    y = arr[:height, :width]
     u = arr[height:height + quarter, :width].reshape(height // 2, width // 2)
     v = arr[height + quarter:height + 2 * quarter, :width].reshape(height // 2, width // 2)
-    # int32 throughout: the fixed-point coefficients below do not fit in int16.
-    u = u.repeat(2, axis=0).repeat(2, axis=1).astype(np.int32) - 128
-    v = v.repeat(2, axis=0).repeat(2, axis=1).astype(np.int32) - 128
+    return y, u, v
 
-    rgb = np.empty((height, width, 3), dtype=np.int32)
+
+def yuv_to_rgb(y: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """BT.601 colour conversion, with the chroma planes upsampled to match Y.
+
+    Done in numpy rather than pulling OpenCV onto the Pi for one transform.
+    int32 throughout: the fixed-point coefficients do not fit in int16.
+    """
+    h, w = y.shape
+    y = y.astype(np.int32)
+    u = u.repeat(2, axis=0).repeat(2, axis=1)[:h, :w].astype(np.int32) - 128
+    v = v.repeat(2, axis=0).repeat(2, axis=1)[:h, :w].astype(np.int32) - 128
+
+    rgb = np.empty((h, w, 3), dtype=np.int32)
     rgb[:, :, 0] = y + ((91881 * v) >> 16)                          # R
     rgb[:, :, 1] = y - ((22554 * u + 46802 * v) >> 16)              # G
     rgb[:, :, 2] = y + ((116130 * u) >> 16)                         # B
     return np.clip(rgb, 0, 255).astype(np.uint8)
+
+
+def yuv420_to_rgb(arr: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Convert a whole planar YUV420 buffer to an RGB uint8 image."""
+    return yuv_to_rgb(*yuv420_planes(arr, width, height))
+
+
+def yuv420_crop_to_rgb(arr: np.ndarray, width: int, height: int,
+                       box: tuple[int, int, int, int]) -> np.ndarray:
+    """Convert one rectangle of a YUV420 buffer, without touching the rest.
+
+    A tile sweep only ever looks at a small patch of a big frame, and
+    converting the whole 2304x1296 buffer to RGB every tick would cost far more
+    than the inference does. Coordinates are snapped to even numbers because
+    the chroma planes are half resolution.
+    """
+    x0, y0, x1, y1 = (v // 2 * 2 for v in box)
+    x1, y1 = max(x1, x0 + 2), max(y1, y0 + 2)
+    y, u, v = yuv420_planes(arr, width, height)
+    return yuv_to_rgb(
+        y[y0:y1, x0:x1],
+        u[y0 // 2:y1 // 2, x0 // 2:x1 // 2],
+        v[y0 // 2:y1 // 2, x0 // 2:x1 // 2],
+    )
 
 
 def resize_nn(img: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
@@ -321,14 +354,12 @@ class Detector:
                 n / max(0.1, config.VISION_FPS), zone_txt,
                 ", ".join(sorted(self._wanted)) or "anything",
             )
-            from lillycam.settings import stream
-
-            if stream.width < _MIN_TILED_WIDTH:
+            source = self._camera.detect_width()
+            if source and source < _MIN_TILED_WIDTH:
                 log.warning(
-                    "Tiled scanning needs a stream at least %dpx wide to keep enough "
-                    "detail in each tile; this one is %dpx, so a distant cat will still "
-                    "be missed. Pick a sharper stream preset in Settings.",
-                    _MIN_TILED_WIDTH, stream.width,
+                    "Detecting from a %dpx frame; tiles need about %dpx to resolve a "
+                    "distant cat. Raise VISION_SOURCE_WIDTH or check the sensor modes.",
+                    source, _MIN_TILED_WIDTH,
                 )
         else:
             log.info(
@@ -411,17 +442,17 @@ class Detector:
             self._forget()  # nothing to see while the camera naps
             return
 
-        rgb = self._source_frame()
-        if rgb is None:
+        source = self._source_frame()
+        if source is None:
             return
-        height, width = rgb.shape[:2]
+        buf, width, height = source
         crop = self._next_crop(width, height)
         x0, y0, x1, y1 = crop
         if x1 - x0 < 8 or y1 - y0 < 8:
             return
 
         t0 = time.monotonic()
-        dets = self._infer(rgb[y0:y1, x0:x1])
+        dets = self._infer(yuv420_crop_to_rgb(buf, width, height, crop))
         infer_ms = (time.monotonic() - t0) * 1000
         # _infer works in the crop's own coordinates; the UI wants the frame's.
         dets = [_to_frame(d, crop, width, height) for d in dets]
@@ -452,22 +483,16 @@ class Detector:
             self._tracker.update(dets[0])
 
     def _source_frame(self):
-        """The frame to inspect, cached across several tiles.
+        """`(yuv420_buffer, width, height)` to inspect, cached across tiles.
 
-        Tiling reads the main stream because tiles must carry native detail.
-        A capture costs about 55ms, so it is reused for a couple of seconds
-        rather than grabbed once per tile.
+        A capture costs tens of milliseconds, so a tile sweep reuses one frame
+        for a couple of seconds rather than grabbing one per tile. The frame is
+        left as YUV420 and only the tile being inspected is converted.
         """
-        if not self._tiles:
-            size = self._camera.lores_size
-            buf = self._camera.capture_lores()
-            if buf is None or size is None:
-                return None
-            return yuv420_to_rgb(buf, size[0], size[1])
-
         now = time.monotonic()
-        if self._frame is None or (now - self._frame_at) > _FRAME_MAX_AGE:
-            frame = self._camera.capture_main()
+        max_age = _FRAME_MAX_AGE if self._tiles else 0.0
+        if self._frame is None or (now - self._frame_at) > max_age:
+            frame = self._camera.capture_detect()
             if frame is None:
                 return None
             self._frame, self._frame_at = frame, now
@@ -578,7 +603,7 @@ class Detector:
         found.sort(key=lambda d: d.score, reverse=True)
         with self._state_lock:
             self._last_raw = raw[:10]
-            self._last_frame = rgb
+            self._last_frame = rgb  # the patch just inspected, for /vision/debug
         return found
 
     def _label_for(self, class_id: int) -> str:
