@@ -201,6 +201,8 @@ class Detector:
         Raises if the model or a TFLite runtime is missing, so startup can log
         the misconfiguration and carry on without vision.
         """
+        if self._thread is not None and self._thread.is_alive():
+            return  # already running; the Settings panel can ask twice
         self._load_model()
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="vision", daemon=True)

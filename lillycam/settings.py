@@ -1,4 +1,9 @@
-"""Runtime stream settings, changeable from the web UI.
+"""Runtime settings, changeable from the web UI.
+
+Two stores, both persisted to `STATE_DIR` so a redeploy does not reset them:
+`stream` holds the video parameters, `prefs` holds the on/off switches the
+Settings panel exposes (camera chirp, idle power-off, detection, tracking,
+alerts).
 
 Resolution, frame rate and JPEG quality are the knobs that matter over a phone
 connection, and they are exactly the ones you want to reach for while watching
@@ -165,5 +170,92 @@ def _validate(values: dict) -> None:
         raise ValueError("quality must be between 1 and 95")
 
 
-# Process-wide singleton shared by the camera and the web routes.
+class Prefs:
+    """The Settings panel's on/off switches, persisted to `STATE_DIR/prefs.json`.
+
+    Every key defaults to the matching `.env` value, so a fresh install behaves
+    exactly as configured and the panel simply becomes another way to change it.
+    These are all runtime-safe: nothing here needs a service restart.
+    """
+
+    KEYS = ("camera_sound", "camera_off_on_idle", "vision_detect", "vision_track", "vision_notify")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._values = self._defaults()
+        self._load()
+
+    @staticmethod
+    def _defaults() -> dict:
+        return {
+            "camera_sound": config.CAMERA_SOUND,
+            "camera_off_on_idle": config.CAMERA_OFF_ON_IDLE,
+            "vision_detect": config.VISION_ENABLED,
+            "vision_track": config.VISION_TRACK,
+            "vision_notify": config.VISION_NOTIFY,
+        }
+
+    def get(self, key: str) -> bool:
+        """Current value of one switch."""
+        with self._lock:
+            return bool(self._values.get(key, False))
+
+    def as_dict(self) -> dict:
+        """All switches, for `/settings`."""
+        with self._lock:
+            return dict(self._values)
+
+    def set(self, **changes) -> dict:
+        """Flip one or more switches. Unknown keys raise ValueError."""
+        clean = {}
+        for key, value in changes.items():
+            if value is None:
+                continue
+            if key not in self.KEYS:
+                raise ValueError(f"unknown setting '{key}'")
+            clean[key] = bool(value)
+        if clean:
+            with self._lock:
+                self._values.update(clean)
+            self._save()
+            log.info("Settings: %s", ", ".join(f"{k}={v}" for k, v in sorted(clean.items())))
+        return self.as_dict()
+
+    def reset(self) -> dict:
+        """Drop the saved switches and go back to the .env values."""
+        with self._lock:
+            self._values = self._defaults()
+        try:
+            self._path().unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("Could not remove %s: %s", self._path(), exc)
+        return self.as_dict()
+
+    @staticmethod
+    def _path():
+        return config.STATE_DIR / "prefs.json"
+
+    def _load(self) -> None:
+        path = self._path()
+        if not path.exists():
+            return
+        try:
+            saved = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            log.warning("Ignoring unreadable settings at %s: %s", path, exc)
+            return
+        for key in self.KEYS:
+            if key in saved:
+                self._values[key] = bool(saved[key])
+
+    def _save(self) -> None:
+        try:
+            config.STATE_DIR.mkdir(parents=True, exist_ok=True)
+            self._path().write_text(json.dumps(self._values))
+        except OSError as exc:
+            log.warning("Could not save settings: %s", exc)
+
+
+# Process-wide singletons shared by the hardware layer and the web routes.
 stream = StreamSettings()
+prefs = Prefs()

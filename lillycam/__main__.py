@@ -24,7 +24,9 @@ def _notify_arrival(det) -> None:
     Rate limiting lives in the detector (VISION_NOTIFY_COOLDOWN); this only has
     to decide whether alerts are wanted and reachable.
     """
-    if not (config.VISION_NOTIFY and config.PUSH_ENABLED):
+    from lillycam.settings import prefs
+
+    if not (prefs.get("vision_notify") and config.PUSH_ENABLED):
         return
     from lillycam.web.push import send_to_all
 
@@ -90,10 +92,19 @@ def main() -> None:
             if camera is None:
                 log.warning("VISION_ENABLED but no camera; skipping cat recognition")
             else:
-                tracker = ServoTracker(servo) if servo is not None else None
+                from lillycam.settings import prefs
+
+                tracker = (
+                    ServoTracker(servo, enabled=prefs.get("vision_track"))
+                    if servo is not None
+                    else None
+                )
                 try:
                     detector = Detector(camera, on_arrival=_notify_arrival, tracker=tracker)
-                    detector.start()
+                    if prefs.get("vision_detect"):
+                        detector.start()
+                    else:
+                        log.info("Cat recognition ready but switched off in Settings")
                 except Exception as exc:
                     log.warning("Cat recognition not available: %s", exc)
                     detector = None
@@ -110,17 +121,21 @@ def main() -> None:
 
         # Power-saver: when the last controller leaves, turn the camera off so
         # it never streams with nobody watching (single-core Pi, privacy too).
-        if config.CAMERA_OFF_ON_IDLE:
-            from lillycam.control import lock
+        # Registered unconditionally and gated on the live pref, so the Settings
+        # panel can turn it on and off without a restart.
+        from lillycam.control import lock
+        from lillycam.settings import prefs
 
-            def _on_idle() -> None:
-                if camera is not None and camera.is_streaming:
-                    log.info("No controller connected; turning camera off")
-                    camera.stop_stream()
-                if display is not None:
-                    display.set_camera(False)
+        def _on_idle() -> None:
+            if not prefs.get("camera_off_on_idle"):
+                return
+            if camera is not None and camera.is_streaming:
+                log.info("No controller connected; turning camera off")
+                camera.stop_stream()
+            if display is not None:
+                display.set_camera(False)
 
-            lock.set_on_release(_on_idle)
+        lock.set_on_release(_on_idle)
 
         if display is not None:
             display.show_status(port=config.FLASK_PORT)

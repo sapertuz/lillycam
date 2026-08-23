@@ -115,8 +115,8 @@ def camera_on():
         current_app.display.set_camera(True)
     # The camera-on chirp is optional: never let a missing audio stack (no
     # PortAudio, or no I2S sound card) block turning the camera on.
-    from lillycam import config as cfg
-    if cfg.CAMERA_SOUND:
+    from lillycam.settings import prefs
+    if prefs.get("camera_sound"):
         try:
             from lillycam import audio
             audio.chirp_async()
@@ -193,6 +193,100 @@ def serve_capture(filename):
     """Download a previously captured still image."""
     from lillycam import config
     return send_from_directory(config.CAPTURE_DIR, filename)
+
+
+# --- Settings panel ---
+
+def _settings_payload() -> dict:
+    """Everything the Settings panel needs: values, options and what is possible.
+
+    `available` describes this build so the panel can explain why something is
+    off rather than showing a dead switch: cat recognition needs the pro board
+    plus a model, and alerts need PUSH_ENABLED and HTTPS.
+    """
+    from lillycam import config
+    from lillycam.settings import prefs, stream
+
+    detector = current_app.detector
+    return {
+        "model": config.LILLYCAM_MODEL,
+        "version": _version(),
+        "stream": {**stream.as_dict(), "presets": stream.presets()},
+        "prefs": prefs.as_dict(),
+        "available": {
+            "vision": detector is not None,
+            "vision_reason": config.VISION_REFUSED or _vision_reason(detector),
+            "tracking": current_app.tracker is not None,
+            "push": config.PUSH_ENABLED,
+        },
+    }
+
+
+def _version() -> str:
+    from lillycam import __version__
+
+    return __version__
+
+
+def _vision_reason(detector) -> str | None:
+    """Why cat recognition is unavailable, when it is."""
+    from lillycam import config
+
+    if detector is not None:
+        return None
+    if not config.VISION_ENABLED:
+        return "Set VISION_ENABLED in .env and restart (see docs/vision.md)"
+    return "No detection model or TFLite runtime found (see docs/vision.md)"
+
+
+@bp.route("/settings")
+def settings_state():
+    """Everything the Settings panel shows, in one request."""
+    return jsonify(_settings_payload())
+
+
+@bp.route("/settings", methods=["POST"])
+def set_settings():
+    """Change any of the Settings panel's switches.
+
+    JSON body: any of camera_sound, camera_off_on_idle, vision_detect,
+    vision_track, vision_notify. Switches that drive live objects (the detector
+    thread, the servo tracker) are applied immediately, not just recorded.
+    """
+    if not _has_control():
+        return _locked_response()
+    from lillycam.settings import prefs
+
+    data = request.get_json(silent=True) or {}
+    try:
+        if data.get("reset"):
+            prefs.reset()
+        else:
+            prefs.set(**{k: data[k] for k in data if k != "reset"})
+    except (ValueError, TypeError) as exc:
+        return jsonify(error=str(exc)), 400
+
+    _apply_prefs(data)
+    return jsonify(_settings_payload())
+
+
+def _apply_prefs(data: dict) -> None:
+    """Push switch changes onto the live objects they control."""
+    from lillycam.settings import prefs
+
+    tracker = current_app.tracker
+    if tracker is not None and ("vision_track" in data or data.get("reset")):
+        tracker.set_enabled(prefs.get("vision_track"))
+
+    detector = current_app.detector
+    if detector is not None and ("vision_detect" in data or data.get("reset")):
+        try:
+            if prefs.get("vision_detect"):
+                detector.start()
+            else:
+                detector.stop()
+        except Exception as exc:  # a failed model load must not 500 the panel
+            log.warning("Could not change detection state: %s", exc)
 
 
 # --- Stream settings ---
@@ -305,8 +399,11 @@ def vision_track():
     tracker = current_app.tracker
     if tracker is None:
         return jsonify(error="Auto-tracking not available"), 503
+    from lillycam.settings import prefs
+
     data = request.get_json(silent=True) or {}
     want = (not tracker.enabled) if "on" not in data else bool(data["on"])
+    prefs.set(vision_track=want)
     return jsonify(tracking=tracker.set_enabled(want))
 
 

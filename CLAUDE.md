@@ -88,6 +88,34 @@ Summary by subsystem:
   `object-fit: cover`, which center-cropped a 16:9 stream. It is now `contain` with the box
   following the frame (`--vp-aspect`, set from `naturalWidth/naturalHeight`). Every stream preset
   is a straight scale of the sensor's own aspect (4:3 IMX219, 16:9 IMX708), never a crop of it.
+- **Settings panel over .env** (user ask): anything changeable at runtime belongs in the in-app
+  Settings sheet, not just `.env`. `settings.prefs` is the persisted switch store
+  (`STATE_DIR/prefs.json`), `settings.stream` the video parameters, and `GET /settings` returns
+  both plus an `available` block saying what this build can actually do, so the panel explains a
+  disabled switch instead of showing a dead one. Every switch must drive the live object as well
+  as being recorded (`_apply_prefs` starts/stops the detector, arms the tracker); a setting that
+  only writes a file is a bug. Code reads `prefs.get(...)`, never the `config.*` value directly,
+  or the panel silently stops working.
+- **No continuous gestures over the VPN** (learned from testing): pinch-to-zoom was removed
+  because every frame of the gesture was a round trip plus a sensor crop change, which over
+  Tailscale felt like wading. The rule: a gesture may update the local CSS preview as often as it
+  likes, but may only talk to the Pi on a discrete event. Zoom is the +/- pill and double-tap
+  (one request each); panning is a drag that previews locally and commits once on release.
+- **Camera controls belong on the feed**: shutter, full screen and zoom are overlaid on the live
+  view rather than being cards below it. That is where a camera app puts them, and it is what
+  lets the whole console fit one phone screen. The viewport is height-capped
+  (`--vp-max-h`, default 34vh) with width following the aspect, so a 4:3 frame cannot push the
+  controls off screen.
+- **The PWA has no browser chrome, so it needs its own way back**: anything that used to open a
+  new tab (the capture link) is a dead end once installed to the home screen. Captures open in an
+  in-app viewer with a back button. Same reasoning behind the CSS full-screen mode: iOS Safari
+  will not take a non-video element fullscreen, so the Fullscreen API is a bonus, not the
+  mechanism.
+- **Control must not be lost mid-session**: `CONTROL_TIMEOUT` is 90s (was 15s, which a sleeping
+  phone tab or a slow cellular moment blew through). A 423 on the heartbeat is not treated as a
+  takeover: the client silently re-claims first and only shows the lock screen if someone else
+  really holds the slot. `pagehide` releases only when `e.persisted` is false, since iOS fires it
+  on app switch and releasing there hands the slot away (and powers the camera down) mid-use.
 - **Stream settings are runtime, not boot-time**: resolution, fps and quality are the knobs worth
   reaching for over a phone connection, so `lillycam/settings.py` holds them live and the web UI
   changes them via per-model presets. Applying one restarts the stream (about a second of black)
@@ -211,7 +239,7 @@ lillycam/
 │   ├── servo.py                   # servo control (base rotation)
 │   ├── audio.py                   # mic recording + speaker playback (half-duplex)
 │   ├── vision.py                  # cat recognition (TFLite) + servo auto-tracking (pro only)
-│   ├── settings.py                # runtime stream settings (presets, persistence)
+│   ├── settings.py                # runtime settings: stream presets + Settings-panel switches
 │   ├── display.py                 # SSD1306 OLED status display
 │   ├── pins.py                    # GPIO pin assignments (single source of truth)
 │   └── config.py                  # loads .env / defaults

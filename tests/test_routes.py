@@ -270,10 +270,13 @@ def test_vision_track_needs_control(vision_client):
 def settings_dir(tmp_path, monkeypatch):
     """Keep saved stream settings out of the developer's real ~/.lillycam."""
     from lillycam import config
-    from lillycam.settings import stream
+    from lillycam.settings import prefs, stream
 
     monkeypatch.setattr(config, "STATE_DIR", tmp_path)
+    prefs.reset()   # the singletons outlive a test, so start and end clean
+    stream.reset()
     yield tmp_path
+    prefs.reset()
     stream.reset()
 
 
@@ -334,3 +337,92 @@ def test_stream_settings_need_control(client, settings_dir):
     other = c.application.test_client()
     assert other.post("/stream/settings", json={"preset": "smooth"}).status_code == 423
     assert other.get("/stream/settings").status_code == 200  # reading is fine
+
+
+# --- Settings panel ---
+
+def test_settings_reports_values_and_capabilities(client, settings_dir):
+    """One request gives the panel values, options and what this build can do."""
+    c, *_ = client
+    d = c.get("/settings").get_json()
+    assert set(d) == {"model", "version", "stream", "prefs", "available"}
+    assert "presets" in d["stream"]
+    assert set(d["prefs"]) == {
+        "camera_sound", "camera_off_on_idle", "vision_detect", "vision_track", "vision_notify",
+    }
+    # No detector on this build, and the panel is told why rather than left guessing.
+    assert d["available"]["vision"] is False
+    assert d["available"]["vision_reason"]
+
+
+def test_settings_reports_vision_available_when_it_is(vision_client, settings_dir):
+    c, *_ = vision_client
+    a = c.get("/settings").get_json()["available"]
+    assert a["vision"] is True and a["tracking"] is True
+    assert a["vision_reason"] is None
+
+
+def test_a_switch_can_be_flipped(client, settings_dir):
+    c, *_ = client
+    d = c.post("/settings", json={"camera_sound": False}).get_json()
+    assert d["prefs"]["camera_sound"] is False
+
+
+def test_flipping_tracking_reaches_the_tracker(vision_client, settings_dir):
+    """A switch must drive the live object, not just be recorded."""
+    c, _, tracker = vision_client
+    c.post("/settings", json={"vision_track": True})
+    tracker.set_enabled.assert_called_once_with(True)
+
+
+def test_turning_detection_off_stops_the_detector(vision_client, settings_dir):
+    c, detector, _ = vision_client
+    c.post("/settings", json={"vision_detect": False})
+    detector.stop.assert_called_once()
+    c.post("/settings", json={"vision_detect": True})
+    detector.start.assert_called_once()
+
+
+def test_a_detector_that_fails_to_start_does_not_500(vision_client, settings_dir):
+    """A missing model should leave the panel usable, not break it."""
+    c, detector, _ = vision_client
+    detector.start.side_effect = RuntimeError("no model")
+    assert c.post("/settings", json={"vision_detect": True}).status_code == 200
+
+
+def test_an_unknown_switch_is_a_400(client, settings_dir):
+    c, *_ = client
+    res = c.post("/settings", json={"turbo": True})
+    assert res.status_code == 400
+    assert "unknown setting" in res.get_json()["error"]
+
+
+def test_settings_reset_restores_the_defaults(client, settings_dir):
+    from lillycam import config
+
+    c, *_ = client
+    c.post("/settings", json={"camera_sound": not config.CAMERA_SOUND})
+    d = c.post("/settings", json={"reset": True}).get_json()
+    assert d["prefs"]["camera_sound"] == config.CAMERA_SOUND
+
+
+def test_settings_changes_need_control(client, settings_dir):
+    c, *_ = client
+    other = c.application.test_client()
+    assert other.post("/settings", json={"camera_sound": False}).status_code == 423
+    assert other.get("/settings").status_code == 200  # reading is fine
+
+
+def test_the_camera_chirp_follows_the_switch(client, settings_dir):
+    """Turning the chirp off in Settings must actually silence camera-on."""
+    from unittest.mock import patch
+
+    c, *_ = client
+    c.post("/settings", json={"camera_sound": False})
+    with patch("lillycam.audio.chirp_async") as chirp:
+        c.post("/camera/on")
+        chirp.assert_not_called()
+    c.post("/settings", json={"camera_sound": True})
+    with patch("lillycam.audio.chirp_async") as chirp:
+        c.post("/camera/on")
+        chirp.assert_called_once()

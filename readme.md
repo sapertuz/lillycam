@@ -20,14 +20,16 @@ surround. The mic has a paw print. The corner pieces are fish.
 
 - **Live video** — 640x480 @ 15fps MJPEG stream via Flask, up to 1280x720 @ 30fps on Pro (off by default at boot; wake it from the web UI). The feed reconnects itself after a stall and drops the connection while the tab is in the background
 - **Digital zoom** — up to 4x, cropped on the sensor so the zoomed frame keeps full resolution. Pinch, double-tap, drag to pan, or use the +/- control on the live view
-- **Adjustable stream** — Smooth / Balanced / Sharp presets in the web UI change resolution, frame rate and quality without touching `.env`; the choice sticks across restarts. Every preset is a scale of the sensor's full frame, so changing it never costs field of view, and the live view reshapes to whatever the camera sends rather than cropping it
+- **Settings panel** — stream quality, cat recognition, alerts and camera behaviour all live in one sheet in the app; changes apply immediately and stick across restarts
+- **Adjustable stream** — Smooth / Balanced / Sharp presets change resolution, frame rate and quality without touching `.env`. Every preset is a scale of the sensor's full frame, so changing it never costs field of view, and the live view reshapes to whatever the camera sends rather than cropping it
+- **Full screen** — a button on the live feed fills the screen (works in the iOS home-screen app, where the Fullscreen API does not)
 - **Cat recognition (Pro only)** — optional TFLite detector that boxes Lilly on the live view, alerts you when she shows up, and can pan the base to follow her ([docs/vision.md](docs/vision.md))
 - **Treat dispensing** — 28BYJ-48 5V stepper motor with a cylindrical funnel insert
 - **Base rotation** — SG90 servo for panning the whole unit
 - **Two-way audio** — INMP441 I2S mic + MAX98357A amp (half-duplex, push-to-talk)
 - **Status display** — SSD1306 OLED with an animated cat face (sleeps when the camera is off, wakes when on) plus connection status and last dispense time
 - **Single-connection control** — only one device drives LillyCam at a time (saves resources, avoids servo/dispenser conflicts); a second device sees a lock screen and can take over. The camera turns off automatically when the last viewer leaves
-- **Full-res stills** — 3280x2464 captures saved with timestamps
+- **Full-res stills** — a shutter on the live feed; captures come out at the sensor's full resolution and open in an in-app viewer
 - **Remote access** — Tailscale VPN, accessible from phone or laptop
 - **3D printed enclosure** — cat-themed decorative panels (editable STEP + print-ready STL in [`3d-models/`](3d-models/))
 
@@ -204,7 +206,7 @@ lillycam/
 │   ├── servo.py           (base rotation)
 │   ├── audio.py           (half-duplex mic + speaker)
 │   ├── vision.py          (cat recognition + servo auto-tracking, Pro only)
-│   ├── settings.py        (runtime stream settings, changeable from the UI)
+│   ├── settings.py        (runtime settings, changeable from the Settings panel)
 │   ├── display.py         (OLED status)
 │   ├── app.py             (Flask factory)
 │   └── web/               (routes, templates, static)

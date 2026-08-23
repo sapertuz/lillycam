@@ -5,7 +5,7 @@ import json
 import pytest
 
 from lillycam import config
-from lillycam.settings import StreamSettings
+from lillycam.settings import Prefs, StreamSettings
 
 
 @pytest.fixture()
@@ -164,3 +164,63 @@ def test_the_detector_stream_never_exceeds_the_main_stream(state_dir, monkeypatc
     cfg = cam._build_stream_config(_FakePicam())
     assert cfg["lores"]["size"] == (240, 180)
     assert cfg["lores"]["size"] <= cfg["main"]["size"]
+
+
+# --- Prefs: the Settings panel's switches ---
+
+def test_prefs_default_to_the_env_values(state_dir):
+    p = Prefs()
+    assert p.get("camera_sound") == config.CAMERA_SOUND
+    assert p.get("camera_off_on_idle") == config.CAMERA_OFF_ON_IDLE
+    assert p.get("vision_detect") == config.VISION_ENABLED
+
+
+def test_setting_a_switch_persists(state_dir):
+    p = Prefs()
+    p.set(camera_sound=False)
+    assert p.get("camera_sound") is False
+    assert Prefs().get("camera_sound") is False  # a fresh process agrees
+
+
+def test_several_switches_at_once(state_dir):
+    p = Prefs()
+    d = p.set(camera_sound=False, vision_notify=True)
+    assert d["camera_sound"] is False and d["vision_notify"] is True
+
+
+def test_values_are_coerced_to_booleans(state_dir):
+    """The browser sends JSON true/false, but be strict about what is stored."""
+    p = Prefs()
+    p.set(camera_sound=1)
+    assert p.get("camera_sound") is True
+
+
+def test_none_values_are_ignored(state_dir):
+    p = Prefs()
+    before = p.as_dict()
+    assert p.set(camera_sound=None) == before
+
+
+def test_an_unknown_switch_is_rejected(state_dir):
+    with pytest.raises(ValueError, match="unknown setting"):
+        Prefs().set(turbo=True)
+
+
+def test_prefs_reset_returns_to_the_env_values(state_dir):
+    p = Prefs()
+    p.set(camera_sound=not config.CAMERA_SOUND)
+    assert p.reset()["camera_sound"] == config.CAMERA_SOUND
+    assert not (state_dir / "prefs.json").exists()
+
+
+def test_a_corrupt_prefs_file_is_ignored(state_dir):
+    (state_dir / "prefs.json").write_text("{oops")
+    assert Prefs().get("camera_sound") == config.CAMERA_SOUND
+
+
+def test_unknown_keys_in_a_saved_file_are_skipped(state_dir):
+    """An older or newer build's file must not break this one."""
+    (state_dir / "prefs.json").write_text(json.dumps({"camera_sound": False, "gone": 1}))
+    p = Prefs()
+    assert p.get("camera_sound") is False
+    assert "gone" not in p.as_dict()

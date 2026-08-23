@@ -146,7 +146,11 @@ TAILSCALE_CERT: str | None = _str("TAILSCALE_CERT", "") or None
 TAILSCALE_KEY: str | None = _str("TAILSCALE_KEY", "") or None
 
 # --- Control lock ---
-CONTROL_TIMEOUT: float = _float("CONTROL_TIMEOUT", 15.0)  # seconds before an idle controller is auto-released
+# Seconds of silence before an idle controller is auto-released. The client
+# beats every 5s, so this is how many missed beats it survives. 15s was far too
+# tight: a phone that sleeps the tab, a lift, or a slow cellular moment all
+# stall the beat for longer than that and cost you control mid-session.
+CONTROL_TIMEOUT: float = _float("CONTROL_TIMEOUT", 90.0)
 CAMERA_OFF_ON_IDLE: bool = _bool("CAMERA_OFF_ON_IDLE", True)  # turn the camera off when the last controller leaves
 
 # --- OLED ---

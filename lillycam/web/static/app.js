@@ -23,6 +23,7 @@ const lockTitle = document.getElementById("lock-title");
 const lockSub = document.getElementById("lock-sub");
 const btnTake = document.getElementById("btn-take");
 const streamImg = document.getElementById("stream");
+const viewportEl = document.querySelector(".viewport");
 let haveControl = false;
 let heartbeatTimer = null;
 let statusTimer = null;
@@ -63,12 +64,33 @@ function showLocked(title, sub) {
 
 function startHeartbeat() {
   stopHeartbeat();
-  heartbeatTimer = setInterval(async () => {
-    try {
-      const res = await fetch("/session/heartbeat", { method: "POST" });
-      if (res.status === 423) showLocked("You were disconnected", "Another device took control of Lilly.");
-    } catch { /* ignore a transient miss; next beat re-checks */ }
-  }, 5000);
+  heartbeatTimer = setInterval(beat, 5000);
+}
+
+// A missed beat is almost never a takeover: a phone sleeps the tab, a lift eats
+// the signal. So when the server says we no longer hold the slot, quietly ask
+// for it back first, and only show the lock screen if someone else really has
+// it. Losing control while you are still using LillyCam should not happen.
+async function beat() {
+  try {
+    const res = await fetch("/session/heartbeat", { method: "POST" });
+    if (res.status !== 423) return true;
+  } catch {
+    return true;  // transient network trouble; the next beat re-checks
+  }
+  try {
+    const res = await fetch("/session/claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force: false }),
+    });
+    if ((await res.json()).granted) {
+      initController();  // re-sync: the camera may have powered down meanwhile
+      return true;
+    }
+  } catch { /* fall through to the lock screen */ }
+  showLocked("You were disconnected", "Another device took control of Lilly.");
+  return false;
 }
 function stopHeartbeat() { clearInterval(heartbeatTimer); heartbeatTimer = null; }
 
@@ -85,8 +107,11 @@ function stopStatusPolling() { clearInterval(statusTimer); statusTimer = null; }
 
 btnTake.addEventListener("click", () => claim(true));
 
-// Release control when the page goes away so the slot frees immediately.
-window.addEventListener("pagehide", () => {
+// Release control when the page really goes away so the slot frees immediately.
+// e.persisted means the page is going to the back/forward cache, which is what
+// happens when a phone backgrounds the app: keep the slot, we will be back.
+window.addEventListener("pagehide", (e) => {
+  if (e.persisted) return;
   if (haveControl && navigator.sendBeacon) navigator.sendBeacon("/session/release");
 });
 
@@ -148,7 +173,8 @@ function fitViewportToFrame() {
   const a = w / h;
   if (Math.abs(a - vpAspect) < 0.001) return;
   vpAspect = a;
-  document.querySelector(".viewport").style.setProperty("--vp-aspect", `${w} / ${h}`);
+  viewportEl.style.setProperty("--vp-aspect", `${w} / ${h}`);
+  viewportEl.style.setProperty("--vp-ar", a.toFixed(4));  // same ratio, for the height cap
   drawDetections();  // the overlay is positioned in feed pixels, so re-place it
 }
 streamImg.addEventListener("error", scheduleReconnect);
@@ -162,9 +188,14 @@ function scheduleReconnect() {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (!camOn || !haveControl) return;
-  if (document.hidden) detachStream();   // stop making the Pi encode for nobody
-  else attachStream();
+  if (document.hidden) {
+    if (camOn && haveControl) detachStream();  // stop making the Pi encode for nobody
+    return;
+  }
+  // Back on screen: re-check the slot immediately instead of waiting for the
+  // next beat, since the timer was probably frozen while we were away.
+  if (haveControl) beat().then((ok) => { if (ok && camOn) attachStream(); });
+  else claim(false);
 });
 
 // Coming back from the bfcache leaves a dead connection behind.
@@ -354,21 +385,160 @@ async function sendAudio(wavBuffer) {
 }
 
 // --- Capture Still ---
-document.getElementById("btn-capture").addEventListener("click", async () => {
-  const status = document.getElementById("capture-status");
-  status.textContent = "Capturing…";
+// The shutter lives on the feed, where a camera app puts it, and the result
+// opens in an in-app viewer. Opening a new tab is a dead end in a home-screen
+// PWA: there is no browser chrome, so there is no way back.
+const shutter = document.getElementById("btn-capture");
+const shotBox = document.getElementById("shot");
+const shotImg = document.getElementById("shot-img");
+const shotName = document.getElementById("shot-name");
+const shotOpen = document.getElementById("shot-open");
+
+shutter.addEventListener("click", async () => {
+  shutter.disabled = true;
   try {
     const res = await fetch("/capture", { method: "POST" });
     const data = await res.json();
-    if (res.ok) {
-      const filename = data.path.split("/").pop();
-      status.innerHTML = `Saved: <a href="/captures/${encodeURIComponent(filename)}" target="_blank">${filename}</a>`;
-    } else {
-      status.textContent = "Error";
-    }
-  } catch {
-    status.textContent = "Network error";
+    if (res.ok && data.path) showShot(data.path.split("/").pop());
+  } catch { /* nothing saved; the shutter simply re-enables */ }
+  shutter.disabled = false;
+  // Capturing stops and restarts the stream on the Pi, so re-open the feed.
+  if (camOn && haveControl) attachStream();
+});
+
+function showShot(filename) {
+  const url = "/captures/" + encodeURIComponent(filename);
+  shotImg.src = url;
+  shotOpen.href = url;
+  shotName.textContent = filename;
+  shotBox.hidden = false;
+}
+
+function hideShot() {
+  shotBox.hidden = true;
+  shotImg.removeAttribute("src");
+}
+
+document.getElementById("btn-shot-back").addEventListener("click", hideShot);
+
+// --- Full screen ---
+// iOS Safari refuses to take a non-video element fullscreen, so the CSS mode is
+// the real implementation and the Fullscreen API is a bonus where it exists.
+const fsBtn = document.getElementById("btn-fs");
+
+function fsActive() { return document.fullscreenElement === viewportEl; }
+
+function paintFs(on) {
+  body.classList.toggle("fs", on);
+  fsBtn.setAttribute("aria-pressed", on ? "true" : "false");
+  drawDetections();  // the feed just changed size
+}
+
+fsBtn.addEventListener("click", async () => {
+  const goingIn = !body.classList.contains("fs");
+  paintFs(goingIn);
+  try {
+    if (goingIn && viewportEl.requestFullscreen) await viewportEl.requestFullscreen();
+    else if (!goingIn && document.fullscreenElement) await document.exitFullscreen();
+  } catch { /* CSS mode already covers it */ }
+});
+
+// Leaving via Escape or the system gesture must un-style the page too.
+document.addEventListener("fullscreenchange", () => {
+  if (!document.fullscreenElement && body.classList.contains("fs")) paintFs(false);
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (!shotBox.hidden) hideShot();
+  else if (!sheet.hidden) closeSettings();
+  else if (body.classList.contains("fs") && !document.fullscreenElement) paintFs(false);
+});
+
+// --- Settings ---
+// One panel for everything configurable. Values come from /settings, which also
+// reports what this build can actually do, so a switch is never shown live when
+// the hardware behind it is missing.
+const sheet = document.getElementById("settings");
+const aboutList = document.getElementById("about");
+const visionGroup = document.getElementById("grp-vision");
+const visionNote = document.getElementById("vision-note");
+
+function openSettings() {
+  sheet.hidden = false;
+  syncSettings();
+}
+function closeSettings() { sheet.hidden = true; }
+
+document.getElementById("btn-settings").addEventListener("click", openSettings);
+document.getElementById("btn-set-close").addEventListener("click", closeSettings);
+sheet.addEventListener("click", (e) => { if (e.target === sheet) closeSettings(); });
+
+async function syncSettings() {
+  try { paintSettings(await (await fetch("/settings")).json()); } catch { /* retry on next open */ }
+}
+
+function paintSettings(d) {
+  for (const [key, value] of Object.entries(d.prefs || {})) {
+    const sw = sheet.querySelector(`.switch[data-pref="${key}"]`);
+    if (sw) sw.setAttribute("aria-checked", value ? "true" : "false");
   }
+  paintStream(d.stream || {});
+
+  // Grey out cat recognition when this build cannot do it, and say why.
+  const can = (d.available || {});
+  visionGroup.classList.toggle("off", !can.vision);
+  visionNote.textContent = can.vision ? "" : (can.vision_reason || "");
+  const trackSw = sheet.querySelector('.switch[data-pref="vision_track"]');
+  if (trackSw) trackSw.closest(".toggle-row").hidden = !can.tracking;
+
+  // Turning detection on from the panel should start the overlay right away.
+  if (camOn && haveControl && can.vision && d.prefs && d.prefs.vision_detect) startVisionPolling();
+
+  aboutList.replaceChildren();
+  const rows = [
+    ["Model", d.model === "pro" ? "LillyCam Pro" : "LillyCam"],
+    ["Version", d.version || "-"],
+    ["Stream", `${d.stream.width}\u00d7${d.stream.height} @ ${d.stream.fps}`],
+    ["Alerts", can.push ? "available" : "off"],
+  ];
+  for (const [k, v] of rows) {
+    const dt = document.createElement("dt"); dt.textContent = k;
+    const dd = document.createElement("dd"); dd.textContent = v;
+    aboutList.append(dt, dd);
+  }
+}
+
+// One delegated handler for every switch in the panel.
+sheet.addEventListener("click", async (e) => {
+  const sw = e.target.closest(".switch[data-pref]");
+  if (!sw) return;
+  const key = sw.dataset.pref;
+  const want = sw.getAttribute("aria-checked") !== "true";
+  sw.setAttribute("aria-checked", want ? "true" : "false");  // optimistic
+  try {
+    const res = await fetch("/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [key]: want }),
+    });
+    if (res.ok) paintSettings(await res.json());
+    else sw.setAttribute("aria-checked", want ? "false" : "true");  // refused; put it back
+  } catch {
+    sw.setAttribute("aria-checked", want ? "false" : "true");
+  }
+});
+
+document.getElementById("btn-set-reset").addEventListener("click", async () => {
+  try {
+    const res = await fetch("/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reset: true }),
+    });
+    if (res.ok) paintSettings(await res.json());
+    await sendStream({ reset: true });
+  } catch { /* leave the panel as it is */ }
 });
 
 // --- Zoom ---
@@ -416,7 +586,7 @@ function applyZoomResponse(d) {
   if (Array.isArray(d.center)) { shownState.cx = d.center[0]; shownState.cy = d.center[1]; }
   // Only adopt the server's framing as our own when no gesture is outstanding,
   // otherwise a slow reply would drag the view back under the finger.
-  if (!zoomDirty && !pinch && !pan) {
+  if (!zoomDirty && !pan) {
     zoomState.zoom = shownState.zoom;
     zoomState.cx = shownState.cx;
     zoomState.cy = shownState.cy;
@@ -428,13 +598,18 @@ async function syncZoom() {
   try { applyZoomResponse(await (await fetch("/zoom")).json()); } catch { paintZoom(); }
 }
 
-// Pinching and dragging fire far faster than the Pi can answer, so keep one
-// request in flight and re-send once with the latest values.
-function sendZoom(zoom, cx, cy) {
+// Update what the UI shows without touching the network. Dragging is smooth
+// because it only moves the local preview; the Pi hears about it once, on
+// release. Over a VPN a request per frame of a gesture is what made it lag.
+function showZoom(zoom, cx, cy) {
   zoomState.zoom = clamp(zoom, 1, zoomState.max);
   if (cx !== undefined) zoomState.cx = clamp(cx, 0, 1);
   if (cy !== undefined) zoomState.cy = clamp(cy, 0, 1);
   paintZoom();
+}
+
+function sendZoom(zoom, cx, cy) {
+  showZoom(zoom, cx, cy);
   flushZoom();
 }
 
@@ -499,74 +674,66 @@ streamImg.addEventListener("dblclick", (e) => {
   sendZoom(zoomState.zoom + 1, s.cx, s.cy);
 });
 
-// Pinch anchors on the spot you grabbed: whatever is between your fingers when
-// the gesture starts stays between them as you spread, and sliding both fingers
-// moves the view. One finger drags the view around once zoomed in.
-let pinch = null;
+// Drag one finger to move around the zoomed image. There is deliberately no
+// pinch-to-zoom: every frame of a pinch is a round trip to the Pi and a sensor
+// crop change, which over the VPN felt like wading. Zoom is the +/- pill and a
+// double-tap, both single requests; panning is a drag, which moves the local
+// preview only and tells the Pi once when you let go.
 let pan = null;
-const touchDist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
-const touchMid = (t) => ({ x: (t[0].clientX + t[1].clientX) / 2, y: (t[0].clientY + t[1].clientY) / 2 });
 
 streamImg.addEventListener("touchstart", (e) => {
-  if (e.touches.length === 2) {
-    e.preventDefault();
-    const mid = touchMid(e.touches);
-    const { fx, fy } = pointToFrame(mid.x, mid.y);
-    // The sensor point under the fingers. Holding this still is what makes the
-    // gesture feel like it is grabbing the image rather than a zoom slider.
-    pinch = { dist: touchDist(e.touches), zoom: zoomState.zoom, anchor: frameToSensor(fx, fy) };
-    pan = null;
-  } else if (e.touches.length === 1 && zoomState.zoom > 1.001) {
+  if (e.touches.length === 1 && zoomState.zoom > 1.001) {
     pan = { x: e.touches[0].clientX, y: e.touches[0].clientY, cx: zoomState.cx, cy: zoomState.cy };
+  } else {
+    pan = null;  // a second finger cancels the drag rather than starting a pinch
   }
 }, { passive: false });
 
 streamImg.addEventListener("touchmove", (e) => {
-  if (pinch && e.touches.length === 2) {
-    e.preventDefault();
-    const zoom = clamp(pinch.zoom * (touchDist(e.touches) / pinch.dist), 1, zoomState.max);
-    // Re-center so the anchor lands back under the (possibly moved) midpoint.
-    const mid = touchMid(e.touches);
-    const { fx, fy } = pointToFrame(mid.x, mid.y);
-    sendZoom(
-      zoom,
-      pinch.anchor.cx - (fx - 0.5) / zoom,
-      pinch.anchor.cy - (fy - 0.5) / zoom,
-    );
-  } else if (pan && e.touches.length === 1) {
-    e.preventDefault();
-    const r = feedRect();
-    // Drag right to look further left: the crop travels against the finger.
-    const dx = (e.touches[0].clientX - pan.x) / r.w / zoomState.zoom;
-    const dy = (e.touches[0].clientY - pan.y) / r.h / zoomState.zoom;
-    sendZoom(zoomState.zoom, pan.cx - dx, pan.cy - dy);
-  }
+  if (!pan || e.touches.length !== 1) return;
+  e.preventDefault();
+  const r = feedRect();
+  // Drag right to look further left: the crop travels against the finger.
+  const dx = (e.touches[0].clientX - pan.x) / r.w / zoomState.zoom;
+  const dy = (e.touches[0].clientY - pan.y) / r.h / zoomState.zoom;
+  showZoom(zoomState.zoom, pan.cx - dx, pan.cy - dy);
 }, { passive: false });
 
 function endGesture() {
-  if (!pinch && !pan) return;
-  pinch = pan = null;
-  flushZoom();  // make sure the Pi ends up on the framing the finger left behind
+  if (!pan) return;
+  pan = null;
+  flushZoom();  // one request, with the framing the finger left behind
 }
 streamImg.addEventListener("touchend", (e) => { if (e.touches.length === 0) endGesture(); });
 streamImg.addEventListener("touchcancel", endGesture);
 
-// Trackpad and mouse-wheel zoom, anchored on the pointer the same way.
-streamImg.addEventListener("wheel", (e) => {
+// Mouse drag does the same thing on a desktop.
+streamImg.addEventListener("mousedown", (e) => {
+  if (zoomState.zoom <= 1.001) return;
   e.preventDefault();
-  const zoom = clamp(zoomState.zoom * Math.exp(-e.deltaY / 300), 1, zoomState.max);
-  const { fx, fy } = pointToFrame(e.clientX, e.clientY);
-  const anchor = frameToSensor(fx, fy);
-  sendZoom(zoom, anchor.cx - (fx - 0.5) / zoom, anchor.cy - (fy - 0.5) / zoom);
-}, { passive: false });
+  const start = { x: e.clientX, y: e.clientY, cx: zoomState.cx, cy: zoomState.cy };
+  const move = (ev) => {
+    const r = feedRect();
+    showZoom(
+      zoomState.zoom,
+      start.cx - (ev.clientX - start.x) / r.w / zoomState.zoom,
+      start.cy - (ev.clientY - start.y) / r.h / zoomState.zoom,
+    );
+  };
+  const up = () => {
+    window.removeEventListener("mousemove", move);
+    window.removeEventListener("mouseup", up);
+    flushZoom();
+  };
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", up);
+});
 
 // --- Cat recognition overlay ---
 // Polls the detector for boxes and draws them over the feed. Everything here
 // no-ops when vision is off on the Pi, so the same UI serves both builds.
 const detLayer = document.getElementById("det-layer");
 const spotTag = document.getElementById("spot-tag");
-const trackRow = document.getElementById("track-row");
-const btnTrack = document.getElementById("btn-track");
 let visionTimer = null;
 let detections = [];
 
@@ -587,14 +754,11 @@ async function pollVision() {
   if (!camOn || !haveControl) return;
   try {
     const d = await (await fetch("/vision/state")).json();
-    if (!d.enabled) {          // this Pi has no detector: stop asking
-      trackRow.hidden = true;
+    if (!d.enabled || !d.running) {  // no detector, or switched off in Settings
       clearDetections();
       stopVisionPolling();
       return;
     }
-    trackRow.hidden = !d.can_track;   // no servo means nothing to follow her with
-    btnTrack.setAttribute("aria-checked", d.tracking ? "true" : "false");
     detections = d.detections || [];
     spotTag.hidden = !d.present;
     drawDetections();
@@ -622,22 +786,6 @@ function drawDetections() {
 }
 
 window.addEventListener("resize", drawDetections);
-
-btnTrack.addEventListener("click", async () => {
-  const want = btnTrack.getAttribute("aria-checked") !== "true";
-  btnTrack.setAttribute("aria-checked", want ? "true" : "false");  // optimistic
-  try {
-    const res = await fetch("/vision/track", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ on: want }),
-    });
-    if (res.ok) {
-      const d = await res.json();
-      btnTrack.setAttribute("aria-checked", d.tracking ? "true" : "false");
-    }
-  } catch { /* the next poll re-syncs the switch */ }
-});
 
 // --- Stream settings ---
 // Resolution, frame rate and quality are the knobs worth reaching for on a
