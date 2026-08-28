@@ -285,3 +285,23 @@ def test_without_tiling_the_encoder_keeps_the_main_stream(state_dir, monkeypatch
     cfg = cam._build_stream_config(_FakePicam())
     assert cfg["main"]["size"] == (live.width, live.height)
     assert cam._tiled is False
+
+
+def test_the_camera_asks_for_few_buffers(state_dir, monkeypatch):
+    """picamera2 defaults to 6, which is tens of MB on a 512MB board."""
+    from lillycam import settings as settings_mod
+    from lillycam.camera import Camera
+
+    monkeypatch.setattr("lillycam.camera.stream_settings", settings_mod.StreamSettings())
+    monkeypatch.setattr(config, "CAMERA_BUFFER_COUNT", 3)
+    cfg = Camera()._build_stream_config(_FakePicam())
+    assert cfg["buffer_count"] == 3
+
+
+def test_a_buffer_count_of_zero_leaves_it_to_picamera2(state_dir, monkeypatch):
+    from lillycam import settings as settings_mod
+    from lillycam.camera import Camera
+
+    monkeypatch.setattr("lillycam.camera.stream_settings", settings_mod.StreamSettings())
+    monkeypatch.setattr(config, "CAMERA_BUFFER_COUNT", 0)
+    assert "buffer_count" not in Camera()._build_stream_config(_FakePicam())

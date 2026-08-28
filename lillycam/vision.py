@@ -14,7 +14,9 @@ The model is not vendored in this repo. Point VISION_MODEL at a downloaded
 `detect.tflite`; see docs/vision.md.
 """
 
+import gc
 import importlib
+import importlib.util
 import logging
 import math
 import threading
@@ -325,6 +327,7 @@ class Detector:
 
         self._wanted = {c.strip().lower() for c in config.VISION_CLASSES.split(",") if c.strip()}
         self._interpreter = None
+        self._idle_since = 0.0
         self._input_size = (300, 300)
         self._input_dtype = np.uint8
         self._out_idx = (0, 1, 2)
@@ -333,14 +336,17 @@ class Detector:
     # --- lifecycle ---
 
     def start(self) -> None:
-        """Load the model and start the detection thread.
+        """Start the detection thread. The model itself loads on first use.
 
-        Raises if the model or a TFLite runtime is missing, so startup can log
-        the misconfiguration and carry on without vision.
+        Raises if the model file or a TFLite runtime is missing, so startup can
+        log the misconfiguration and carry on without vision. The interpreter is
+        deliberately not built here: it costs on the order of a hundred
+        megabytes, which is far too much to hold on a 512MB board for a camera
+        that is off by default and spends most of its life that way.
         """
         if self._thread is not None and self._thread.is_alive():
             return  # already running; the Settings panel can ask twice
-        self._load_model()
+        self._check_model()
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="vision", daemon=True)
         self._thread.start()
@@ -369,15 +375,51 @@ class Detector:
             )
 
     def stop(self) -> None:
-        """Stop the detection thread."""
+        """Stop the detection thread and release the model."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
+        self._release_model()
 
     def close(self) -> None:
         """Alias for stop() so __main__ can shut every peripheral down alike."""
         self.stop()
+
+    @staticmethod
+    def _check_model() -> None:
+        """Fail early if the model or a runtime is missing, without loading it."""
+        model = config.VISION_MODEL
+        if not model.exists():
+            raise FileNotFoundError(
+                f"Detection model not found at {model}. Download one and set "
+                "VISION_MODEL in .env (see docs/vision.md)."
+            )
+        for mod_name, _ in _RUNTIMES:
+            if importlib.util.find_spec(mod_name.split(".")[0]) is not None:
+                return
+        raise RuntimeError(
+            "No TFLite runtime found. Install one with 'pip install ai-edge-litert' "
+            "(see docs/vision.md)."
+        )
+
+    def _ensure_model(self) -> None:
+        """Build the interpreter if it is not currently loaded."""
+        if self._interpreter is None:
+            self._load_model()
+
+    def _release_model(self) -> None:
+        """Drop the interpreter and let its memory and thread pool go.
+
+        The interpreter and its XNNPACK threads are the bulk of this service's
+        footprint. Holding them while the camera is off pushed a 512MB board
+        into swap, and swapping to an SD card is what makes it unresponsive.
+        """
+        if self._interpreter is None:
+            return
+        self._interpreter = None
+        gc.collect()
+        log.info("Detector idle; released the model")
 
     def _load_model(self) -> None:
         model = config.VISION_MODEL
@@ -413,6 +455,7 @@ class Detector:
                 "seen_ago": round(seen_ago, 1) if seen_ago is not None else None,
                 "detections": [d.as_dict() for d in self._live_locked()],
                 "infer_ms": round(self._last_infer_ms),
+                "model_loaded": self._interpreter is not None,
                 "can_track": self._tracker is not None,
                 "tracking": bool(self._tracker and self._tracker.enabled),
                 "error": self._error,
@@ -440,8 +483,17 @@ class Detector:
     def _tick(self) -> None:
         if not self._camera.is_streaming:
             self._forget()  # nothing to see while the camera naps
+            # Hand the memory back once the nap looks settled, rather than
+            # holding a hundred megabytes for a camera nobody is watching.
+            if self._idle_since == 0.0:
+                self._idle_since = time.monotonic()
+            elif (config.VISION_IDLE_UNLOAD
+                  and time.monotonic() - self._idle_since > config.VISION_IDLE_UNLOAD):
+                self._release_model()
             return
 
+        self._idle_since = 0.0
+        self._ensure_model()
         source = self._source_frame()
         if source is None:
             return
@@ -570,6 +622,8 @@ class Detector:
         tensor = np.expand_dims(tensor.astype(self._input_dtype), axis=0)
 
         interp = self._interpreter
+        if interp is None:
+            return []
         interp.set_tensor(interp.get_input_details()[0]["index"], tensor)
         interp.invoke()
 

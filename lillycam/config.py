@@ -123,6 +123,13 @@ CAPTURE_DIR: Path = Path(_str("CAPTURE_DIR", str(Path.home() / "captures")))
 # live view does get soft at the top of the range.
 ZOOM_MAX: float = _float("ZOOM_MAX", 8.0)
 
+# How many frame buffers picamera2 allocates per stream. Its default is 6, which
+# on a 512MB board is a lot of memory to tie up: with tiling the main stream is
+# 2304x1296, so each buffer is about 4.5MB and there are three streams. Fewer
+# buffers risks the occasional dropped frame and saves tens of megabytes, which
+# matters far more here than a perfectly even frame cadence.
+CAMERA_BUFFER_COUNT: int = _int("CAMERA_BUFFER_COUNT", 3)
+
 # --- Stepper ---
 STEPPER_STEPS_PER_DISPENSE: int = _int("STEPPER_STEPS_PER_DISPENSE", 700)  # 28BYJ-48: 2048 full-steps/rev
 STEPPER_STEP_DELAY: float = _float("STEPPER_STEP_DELAY", 0.002)
@@ -222,6 +229,12 @@ VISION_ZONE: str = _str("VISION_ZONE", "0,0,1,1")
 # the native detail they need. This stream is never encoded, so raising it costs
 # memory and capture time, not stream quality.
 VISION_SOURCE_WIDTH: int = _int("VISION_SOURCE_WIDTH", 0)
+# Seconds the camera must stay off before the detector hands the model's memory
+# back. The interpreter and its thread pool are the bulk of this service's
+# footprint, and holding them while nobody is watching pushes a 512MB board into
+# swap. 0 keeps the model loaded permanently, which costs a slower first
+# detection after a wake in exchange for about a hundred megabytes.
+VISION_IDLE_UNLOAD: float = _float("VISION_IDLE_UNLOAD", 45.0)
 
 
 def vision_zone() -> tuple[float, float, float, float]:

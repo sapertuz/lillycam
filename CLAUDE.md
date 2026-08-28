@@ -206,6 +206,17 @@ Summary by subsystem:
 - **`dog` is in `VISION_CLASSES` by default**: this model labels a cat as a dog constantly (on a
   real frame the top box over the cat was "dog" 0.66 with no "cat" box at all). On a camera whose
   only animal is the user's cat, a dog box is her.
+- **Memory is the scarce resource on a 512MB board, not CPU**: a triage of the live Pi found it
+  swapping hard (347MB of zram used, thousands of pages/s) and feeling unresponsive, while the CPU
+  sat mostly idle at 48C with no throttling. The service was 165MB of a 415MB machine that also
+  runs a desktop session (87MB) and tailscaled (82MB), and it serves Pi-hole DNS, so its thrashing
+  read as the whole network being slow. Two fixes: the TFLite interpreter and its XNNPACK thread
+  pool now load on first use and are released after `VISION_IDLE_UNLOAD` seconds with the camera
+  off (the camera is off by default and spends most of its life that way), and
+  `CAMERA_BUFFER_COUNT` drops picamera2's 6 buffers per stream to 3, which matters because the
+  tiled detection stream is 2304x1296. Result: 165MB -> 137MB streaming and 99MB idle, 70 threads
+  -> 20, swap 347MB -> 191MB, paging 1716/3748 -> 152/0 per second. When adding anything that
+  allocates, measure the footprint on the Pi, not just the CPU.
 - **Cat recognition is a passenger**: `lillycam/vision.py` runs a quantized SSD MobileNet TFLite
   model on a separate small `lores` ISP stream (never on decoded JPEGs) in a background thread at
   `VISION_FPS`. The model is not vendored (see `docs/vision.md`); the TFLite runtime is resolved

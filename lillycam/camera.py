@@ -235,10 +235,15 @@ class Camera:
             lores = {"size": lores_size(view), "format": "YUV420"} if self._want_lores else None
         raw_size = self._raw_size(cam, main["size"])
         self._detect_size = main["size"] if self._tiled else None
+        if config.CAMERA_BUFFER_COUNT:
+            controls = dict(controls)
+            buffers = {"buffer_count": max(2, config.CAMERA_BUFFER_COUNT)}
+        else:
+            buffers = {}
         if raw_size is not None:
             try:
                 return cam.create_video_configuration(
-                    main=main, lores=lores, raw={"size": raw_size}, controls=controls
+                    main=main, lores=lores, raw={"size": raw_size}, controls=controls, **buffers
                 )
             except Exception as exc:
                 log.warning(
@@ -246,7 +251,7 @@ class Camera:
                     "the field of view may be narrower than the sensor allows",
                     raw_size[0], raw_size[1], exc,
                 )
-        return cam.create_video_configuration(main=main, lores=lores, controls=controls)
+        return cam.create_video_configuration(main=main, lores=lores, controls=controls, **buffers)
 
     @property
     def lores_size(self) -> tuple[int, int] | None:

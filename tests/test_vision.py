@@ -4,6 +4,9 @@ No TFLite runtime and no camera: the detector is driven with a stub
 interpreter and the tracker with a fake servo.
 """
 
+import threading
+import time
+
 import numpy as np
 import pytest
 
@@ -549,3 +552,64 @@ def test_converting_a_tile_is_cheaper_than_the_whole_frame():
     buf = _yuv_frame(w, h)
     tile = vision.yuv420_crop_to_rgb(buf, w, h, (0, 0, 64, 48))
     assert tile.size * 50 < vision.yuv420_to_rgb(buf, w, h).size
+
+
+# --- the model must not sit in RAM while the camera naps ---
+
+class _IdleCam:
+    """A camera that is off, so the detector has nothing to do."""
+    is_streaming = False
+    lores_size = None
+    def capture_detect(self): return None
+
+
+def _idle_detector(monkeypatch, unload_after):
+    monkeypatch.setattr(config, "VISION_IDLE_UNLOAD", unload_after)
+    det = Detector.__new__(Detector)
+    det._camera = _IdleCam()
+    det._state_lock = threading.Lock()
+    det._seen, det._present, det._idle_since = [], False, 0.0
+    det._interpreter = object()          # stand-in for a loaded model
+    det._tiles, det._frame = 0, None
+    det.released = False
+    return det
+
+
+def test_an_idle_detector_releases_the_model(monkeypatch):
+    """Holding ~100MB for a camera nobody is watching is what caused swapping."""
+    det = _idle_detector(monkeypatch, unload_after=0.05)
+    det._tick()                       # first idle tick just starts the clock
+    assert det._interpreter is not None
+    time.sleep(0.1)
+    det._tick()
+    assert det._interpreter is None
+
+
+def test_a_brief_nap_keeps_the_model(monkeypatch):
+    """Reloading on every short gap would make waking the camera sluggish."""
+    det = _idle_detector(monkeypatch, unload_after=30.0)
+    det._tick()
+    det._tick()
+    assert det._interpreter is not None
+
+
+def test_unloading_can_be_switched_off(monkeypatch):
+    det = _idle_detector(monkeypatch, unload_after=0)
+    det._tick()
+    time.sleep(0.05)
+    det._tick()
+    assert det._interpreter is not None
+
+
+def test_inference_without_a_model_returns_nothing():
+    """A tick that races the release must not explode."""
+    det = _detector_with(boxes=[[0.1, 0.2, 0.5, 0.6]], classes=[16], scores=[0.9])
+    det._interpreter = None
+    assert det._infer(FRAME) == []
+
+
+def test_check_model_reports_a_missing_file(tmp_path, monkeypatch):
+    """Startup should still fail loudly for a misconfiguration, without loading."""
+    monkeypatch.setattr(config, "VISION_MODEL", tmp_path / "nope.tflite")
+    with pytest.raises(FileNotFoundError):
+        Detector._check_model()
