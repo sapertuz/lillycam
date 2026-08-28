@@ -206,6 +206,19 @@ Summary by subsystem:
 - **`dog` is in `VISION_CLASSES` by default**: this model labels a cat as a dog constantly (on a
   real frame the top box over the cat was "dog" 0.66 with no "cat" box at all). On a camera whose
   only animal is the user's cat, a dog box is her.
+- **Do not lower `CAMERA_BUFFER_COUNT`** (regression, already paid for once): trimming picamera2's
+  per-stream buffers from 6 to 3 to save memory starved the libcamera pipeline. It logged
+  `Camera frontend has timed out!`, the camera reported itself on, no frame was ever delivered,
+  and the live view was a black rectangle with a LIVE badge. The default is now 0, meaning leave
+  it to picamera2. A stalled camera costs far more than the memory it saves.
+- **The overlay is not the detector**: a tile is a small blind window, and the model will answer
+  "this whole crop is a cat" for one holding an ear or some cat-coloured texture. Such a box fills
+  its tile, locates nothing, and looked on screen like the detector was wildly wrong when it had
+  in fact found her correctly at 0.68 in another tile. `fills_tile` drops those (the periodic wide
+  look is exempt, since filling the whole frame is meaningful), `merge_overlapping` collapses the
+  same cat reported by neighbouring tiles, and the overlay expires boxes on `VISION_OVERLAY_HOLD`
+  rather than the longer presence hold, so a sweep does not accumulate boxes from patches looked
+  at seconds ago.
 - **Memory is the scarce resource on a 512MB board, not CPU**: a triage of the live Pi found it
   swapping hard (347MB of zram used, thousands of pages/s) and feeling unresponsive, while the CPU
   sat mostly idle at 48C with no throttling. The service was 165MB of a 415MB machine that also

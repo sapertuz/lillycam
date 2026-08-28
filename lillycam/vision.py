@@ -39,6 +39,40 @@ _FRAME_MAX_AGE = 2.0
 _MIN_TILED_WIDTH = 1600
 
 
+def fills_tile(det: "Detection", limit: float) -> bool:
+    """True if a detection covers so much of its crop that it locates nothing.
+
+    Expressed in the crop's own coordinates, before the box is mapped back onto
+    the frame.
+    """
+    return det.box[2] >= limit and det.box[3] >= limit
+
+
+def merge_overlapping(dets: list["Detection"], iou_limit: float = 0.4) -> list["Detection"]:
+    """Keep the best of any group of boxes covering the same thing.
+
+    Overlapping tiles mean one cat can be reported two or three times, and the
+    periodic wide look can report her again. Plain greedy non-maximum
+    suppression, highest score first.
+    """
+    kept: list[Detection] = []
+    for det in sorted(dets, key=lambda d: d.score, reverse=True):
+        if not any(_iou(det.box, k.box) > iou_limit for k in kept):
+            kept.append(det)
+    return kept
+
+
+def _iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    """Intersection over union of two (x, y, w, h) boxes."""
+    ax0, ay0, aw, ah = a
+    bx0, by0, bw, bh = b
+    ix = max(0.0, min(ax0 + aw, bx0 + bw) - max(ax0, bx0))
+    iy = max(0.0, min(ay0 + ah, by0 + bh) - max(ay0, by0))
+    inter = ix * iy
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
 def _to_frame(det: "Detection", crop: tuple[int, int, int, int],
               width: int, height: int) -> "Detection":
     """Re-express a detection from crop coordinates into frame coordinates."""
@@ -462,9 +496,9 @@ class Detector:
             }
 
     def _live_locked(self) -> list[Detection]:
-        """Detections still worth drawing. Caller holds the state lock."""
-        cutoff = time.monotonic() - config.VISION_PRESENCE_HOLD
-        return [d for at, d in self._seen if at >= cutoff]
+        """Boxes still worth drawing, deduplicated. Caller holds the state lock."""
+        cutoff = time.monotonic() - min(config.VISION_OVERLAY_HOLD, config.VISION_PRESENCE_HOLD)
+        return merge_overlapping([d for at, d in self._seen if at >= cutoff])
 
     # --- thread ---
 
@@ -498,7 +532,7 @@ class Detector:
         if source is None:
             return
         buf, width, height = source
-        crop = self._next_crop(width, height)
+        crop, is_tile = self._next_crop(width, height)
         x0, y0, x1, y1 = crop
         if x1 - x0 < 8 or y1 - y0 < 8:
             return
@@ -506,6 +540,10 @@ class Detector:
         t0 = time.monotonic()
         dets = self._infer(yuv420_crop_to_rgb(buf, width, height, crop))
         infer_ms = (time.monotonic() - t0) * 1000
+        # A box filling its tile says "something in this crop" and nothing about
+        # where, so it is noise on the overlay. The wide look is exempt.
+        if is_tile and config.VISION_TILE_FILL_MAX:
+            dets = [d for d in dets if not fills_tile(d, config.VISION_TILE_FILL_MAX)]
         # _infer works in the crop's own coordinates; the UI wants the frame's.
         dets = [_to_frame(d, crop, width, height) for d in dets]
 
@@ -559,19 +597,23 @@ class Detector:
             self._boxes_size = (width, height)
         return self._boxes
 
-    def _next_crop(self, width: int, height: int) -> tuple[int, int, int, int]:
-        """The region to inspect this tick, walking the sweep."""
+    def _next_crop(self, width: int, height: int) -> tuple[tuple[int, int, int, int], bool]:
+        """The region to inspect this tick and whether it is a tile.
+
+        The flag matters because a box filling a small tile is meaningless while
+        one filling the whole frame is not.
+        """
         if not self._tiles:
-            return (0, 0, width, height)
+            return (0, 0, width, height), False
         self._ticks += 1
         # Every so often look at the whole zone instead of a tile, so a cat
         # close to the camera is found without waiting for the sweep.
         if config.VISION_WIDE_EVERY and self._ticks % config.VISION_WIDE_EVERY == 0:
-            return zone_box(width, height, self._zone)
+            return zone_box(width, height, self._zone), False
         boxes = self._boxes_for(width, height)
         crop = boxes[self._sweep % len(boxes)]
         self._sweep = (self._sweep + 1) % len(boxes)
-        return crop
+        return crop, True
 
     def _forget(self) -> None:
         """Drop detection state when the camera is off."""

@@ -613,3 +613,57 @@ def test_check_model_reports_a_missing_file(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "VISION_MODEL", tmp_path / "nope.tflite")
     with pytest.raises(FileNotFoundError):
         Detector._check_model()
+
+
+# --- overlay noise: what made the boxes look wrong on screen ---
+
+def test_a_box_filling_its_tile_is_discarded():
+    """A tile is a blind window; "the whole crop is a cat" locates nothing.
+
+    These are what put stray boxes over an empty chair and an empty table.
+    """
+    from lillycam.vision import fills_tile
+
+    whole = Detection(label="cat", score=0.5, box=(0.0, 0.0, 1.0, 1.0))
+    most = Detection(label="cat", score=0.5, box=(0.05, 0.05, 0.9, 0.9))
+    real = Detection(label="cat", score=0.5, box=(0.2, 0.3, 0.4, 0.35))
+    assert fills_tile(whole, 0.80)
+    assert fills_tile(most, 0.80)
+    assert not fills_tile(real, 0.80)
+
+
+def test_a_tall_thin_box_is_not_treated_as_filling():
+    """Both sides must be large; a cat standing edge to edge is still a cat."""
+    from lillycam.vision import fills_tile
+
+    tall = Detection(label="cat", score=0.5, box=(0.4, 0.0, 0.2, 1.0))
+    assert not fills_tile(tall, 0.80)
+
+
+def test_overlapping_boxes_are_merged_keeping_the_best():
+    """Overlapping tiles report one cat two or three times."""
+    from lillycam.vision import merge_overlapping
+
+    a = Detection(label="cat", score=0.68, box=(0.30, 0.40, 0.20, 0.30))
+    b = Detection(label="cat", score=0.49, box=(0.32, 0.42, 0.20, 0.30))  # same cat
+    c = Detection(label="cat", score=0.59, box=(0.70, 0.10, 0.10, 0.10))  # elsewhere
+    kept = merge_overlapping([a, b, c])
+    assert len(kept) == 2
+    assert kept[0].score == 0.68
+    assert b not in kept
+
+
+def test_merging_leaves_separate_cats_alone():
+    from lillycam.vision import merge_overlapping
+
+    a = Detection(label="cat", score=0.6, box=(0.0, 0.0, 0.2, 0.2))
+    b = Detection(label="cat", score=0.6, box=(0.7, 0.7, 0.2, 0.2))
+    assert len(merge_overlapping([a, b])) == 2
+
+
+def test_the_overlay_forgets_faster_than_presence_does():
+    """A sweep visits one tile at a time, so old boxes must not pile up.
+
+    Presence drives the alert and keeps the longer hold.
+    """
+    assert config.VISION_OVERLAY_HOLD < config.VISION_PRESENCE_HOLD

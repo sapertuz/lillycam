@@ -231,6 +231,24 @@ costs nothing and helps a lot:
 VISION_CLASSES=cat,dog
 ```
 
+### Stray boxes on the overlay
+
+A tile is a small blind window. Shown one that holds an ear, a paw, or some
+cat-coloured texture, the model will happily answer "this whole crop is a cat":
+a box filling the tile, which locates nothing. On screen that reads as the
+detector being wildly wrong even when it has found her correctly elsewhere.
+
+Three things keep the overlay honest, all tunable:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `VISION_TILE_FILL_MAX` | 0.80 | Drops tile detections covering more than this much of their tile. The periodic wide look is exempt, since filling the whole frame does mean something |
+| `VISION_OVERLAY_HOLD` | 2.5 | Seconds a box stays drawn. Shorter than the presence hold on purpose: a sweep looks at one patch at a time, so boxes from several seconds ago do not belong on screen |
+| (automatic) | | Overlapping boxes are merged, keeping the highest score, so one cat seen by two neighbouring tiles is drawn once |
+
+Presence, which drives the alert, still uses `VISION_PRESENCE_HOLD` and is
+unaffected by any of this.
+
 ## Tuning
 
 | Setting | Default | What it does |

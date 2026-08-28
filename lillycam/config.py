@@ -123,12 +123,13 @@ CAPTURE_DIR: Path = Path(_str("CAPTURE_DIR", str(Path.home() / "captures")))
 # live view does get soft at the top of the range.
 ZOOM_MAX: float = _float("ZOOM_MAX", 8.0)
 
-# How many frame buffers picamera2 allocates per stream. Its default is 6, which
-# on a 512MB board is a lot of memory to tie up: with tiling the main stream is
-# 2304x1296, so each buffer is about 4.5MB and there are three streams. Fewer
-# buffers risks the occasional dropped frame and saves tens of megabytes, which
-# matters far more here than a perfectly even frame cadence.
-CAMERA_BUFFER_COUNT: int = _int("CAMERA_BUFFER_COUNT", 3)
+# How many frame buffers picamera2 allocates per stream. 0 leaves it to
+# picamera2, which is the right default: trimming this to 3 to save memory
+# starved the pipeline and produced "Camera frontend has timed out" with the
+# camera reporting itself on and never delivering a frame, which shows up as a
+# black live view. A stalled camera is far worse than the memory it saves, so
+# this is opt-in and wants testing on the actual hardware before being lowered.
+CAMERA_BUFFER_COUNT: int = _int("CAMERA_BUFFER_COUNT", 0)
 
 # --- Stepper ---
 STEPPER_STEPS_PER_DISPENSE: int = _int("STEPPER_STEPS_PER_DISPENSE", 700)  # 28BYJ-48: 2048 full-steps/rev
@@ -235,6 +236,18 @@ VISION_SOURCE_WIDTH: int = _int("VISION_SOURCE_WIDTH", 0)
 # swap. 0 keeps the model loaded permanently, which costs a slower first
 # detection after a wake in exchange for about a hundred megabytes.
 VISION_IDLE_UNLOAD: float = _float("VISION_IDLE_UNLOAD", 45.0)
+# A tile is a small blind window, and the model will happily answer "this whole
+# crop is a cat" for one containing an ear, a paw or just cat-coloured texture.
+# Such a box covers nearly the whole tile and carries no localisation, so it is
+# noise on the overlay. Drop tile detections covering more than this fraction of
+# their tile. The periodic wide look is exempt: filling the frame means
+# something there.
+VISION_TILE_FILL_MAX: float = _float("VISION_TILE_FILL_MAX", 0.80)
+# How long a box stays drawn. Shorter than VISION_PRESENCE_HOLD on purpose: a
+# sweep visits one tile at a time, so without a short expiry the overlay
+# accumulates boxes from patches looked at seconds ago, in framing that may have
+# changed since. Presence, which drives the alert, still uses the longer hold.
+VISION_OVERLAY_HOLD: float = _float("VISION_OVERLAY_HOLD", 2.5)
 
 
 def vision_zone() -> tuple[float, float, float, float]:
