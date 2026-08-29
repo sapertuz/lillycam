@@ -210,7 +210,7 @@ lillycam/
 │   ├── display.py         (OLED status)
 │   ├── app.py             (Flask factory)
 │   └── web/               (routes, templates, static)
-└── tests/                 (unit tests with mocked GPIO)
+└── tests/                 (unit tests with mocked GPIO; tests/browser/ runs app.js under node)
 ```
 
 ## Power

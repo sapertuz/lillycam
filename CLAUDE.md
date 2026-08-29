@@ -216,6 +216,14 @@ Summary by subsystem:
   makes `capture_array` raise, which is handled. `start_stream`/`stop_stream` are also
   exception-safe now: they always close the camera and null the reference, because a half-open
   camera leaves the device busy and no later start can succeed.
+- **Never use a browser API without checking it exists**: the camera toggle used
+  `AbortSignal.timeout()` for its request deadline. Where that is missing it throws immediately,
+  the generic `catch` swallowed it, and a perfectly good `423` from the Pi surfaced as
+  "Network error" with no lock screen, so a control-lock problem looked like a broken network.
+  Timeouts now come from `AbortController` plus `setTimeout`, guarded for its absence too.
+  `tests/browser/camera_toggle.mjs` runs the real app.js against a stub DOM with neither API
+  present; it is dependency-free (`node tests/browser/camera_toggle.mjs`) and fails against the
+  version that shipped this bug.
 - **A stalled pipeline heals itself**: libcamera drops into "Camera frontend has timed out" and
   then delivers nothing while still claiming to be on. `_StreamOutput` timestamps each frame and a
   watchdog thread restarts the stream after `CAMERA_STALL_TIMEOUT` (12s) of silence. The web UI

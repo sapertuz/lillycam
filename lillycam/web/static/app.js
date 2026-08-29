@@ -239,12 +239,7 @@ function initController() {
 camToggle.addEventListener("click", async () => {
   camToggle.disabled = true;
   try {
-    // Don't wait forever: if the Pi is wedged the request never answers, and a
-    // button that silently does nothing is impossible to tell from a dead app.
-    const res = await fetch(camOn ? "/camera/off" : "/camera/on", {
-      method: "POST",
-      signal: AbortSignal.timeout(8000),
-    });
+    const res = await postWithTimeout(camOn ? "/camera/off" : "/camera/on", 15000);
     const d = await res.json().catch(() => ({}));
     if (res.ok) {
       camOn = !!d.on;
@@ -257,11 +252,24 @@ camToggle.addEventListener("click", async () => {
       initController();
     }
   } catch (e) {
-    camNote(e.name === "TimeoutError" ? "The camera is not responding" : "Network error");
+    camNote(e.name === "AbortError" ? "The camera is not responding" : "Network error");
     initController();
   }
   camToggle.disabled = false;
 });
+
+// A POST that gives up after ms. Built from AbortController rather than
+// AbortSignal.timeout, which is not available everywhere: calling it where it
+// is missing throws immediately, and that exception was swallowed by the catch
+// below and reported as "Network error" over the top of a perfectly good reply
+// from the Pi (a 423 that should have shown the lock screen).
+function postWithTimeout(url, ms) {
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+  const opts = { method: "POST" };
+  if (ctrl) opts.signal = ctrl.signal;
+  return fetch(url, opts).finally(() => { if (timer) clearTimeout(timer); });
+}
 
 // A brief line under the wake button. The camera controls had no way at all to
 // report a failure, so a wedged Pi looked exactly like an unresponsive app.
