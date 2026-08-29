@@ -8,11 +8,26 @@ Type=simple
 User=admin
 WorkingDirectory=/home/admin/lillycam
 ExecStart=/home/admin/lillycam/.venv/bin/python -m lillycam
-Restart=on-failure
+Restart=always
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=lillycam
+
+# The camera pipeline is latency sensitive. libcamera gives up on a frame with
+# "Camera frontend has timed out" when the V4L2 dequeue timer expires, which on
+# this hardware happens when the thread waiting for that buffer does not get
+# scheduled in time. Every occurrence so far was on a board that was swapping.
+# Nice and the I/O class make the service less likely to be the one that waits.
+Nice=-5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=2
+
+# 512MB is tight and the kernel had been swapping this service's pages out,
+# which is exactly what causes those stalls. Ask reclaim to look elsewhere
+# first, and to leave it alone entirely when the OOM killer is choosing.
+MemoryLow=160M
+OOMScoreAdjust=-500
 
 # Give the I2S driver time to be ready after boot
 ExecStartPre=/bin/sleep 3

@@ -1,5 +1,7 @@
 """Tests for Flask routes using the test client."""
 
+import ssl
+
 import pytest
 from unittest.mock import MagicMock
 
@@ -462,3 +464,68 @@ def test_alerts_report_ready_when_the_push_blueprint_is_registered(settings_dir)
         c.post("/session/claim")
         a = c.get("/settings").get_json()["available"]
         assert a["push"] is True and a["push_reason"] is None
+
+
+# --- log noise: a viewer walking away is not an error ---
+
+def _record(exc):
+    import logging
+
+    try:
+        raise exc
+    except type(exc):
+        import sys
+        return logging.LogRecord("werkzeug", logging.ERROR, __file__, 1,
+                                 "Error on request:", (), sys.exc_info())
+
+
+def test_a_client_disconnect_is_not_logged_as_an_error():
+    """Every closed tab ended an MJPEG response with a full traceback."""
+    from lillycam.app import _DisconnectFilter
+
+    f = _DisconnectFilter()
+    assert f.filter(_record(BrokenPipeError(32, "Broken pipe"))) is False
+    assert f.filter(_record(ConnectionResetError(104, "reset by peer"))) is False
+
+
+def test_an_ssl_eof_from_a_dropped_viewer_is_also_quiet():
+    """HTTPS clients produce ssl.SSLError instead, for the same situation."""
+    import ssl
+
+    from lillycam.app import _DisconnectFilter
+
+    assert _DisconnectFilter().filter(_record(ssl.SSLError("UNEXPECTED_EOF_WHILE_READING"))) is False
+
+
+def test_a_chained_disconnect_is_still_recognised():
+    """werkzeug re-raises, so the connection error is the __context__."""
+    from lillycam.app import _DisconnectFilter
+
+    try:
+        try:
+            raise ConnectionResetError(104, "reset by peer")
+        except ConnectionResetError:
+            raise ssl.SSLError("UNEXPECTED_EOF_WHILE_READING")
+    except Exception as exc:
+        import logging
+        import sys
+
+        rec = logging.LogRecord("werkzeug", logging.ERROR, __file__, 1,
+                                "Error on request:", (), sys.exc_info())
+        assert _DisconnectFilter().filter(rec) is False
+
+
+def test_a_real_error_still_gets_logged():
+    """The whole point is that genuine faults stay visible."""
+    from lillycam.app import _DisconnectFilter
+
+    assert _DisconnectFilter().filter(_record(ValueError("something actually broke"))) is True
+
+
+def test_records_without_an_exception_pass_through():
+    import logging
+
+    from lillycam.app import _DisconnectFilter
+
+    rec = logging.LogRecord("werkzeug", logging.INFO, __file__, 1, "GET / 200", (), None)
+    assert _DisconnectFilter().filter(rec) is True

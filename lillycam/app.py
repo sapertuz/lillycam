@@ -12,6 +12,33 @@ from flask import Flask
 log = logging.getLogger(__name__)
 
 
+class _DisconnectFilter(logging.Filter):
+    """Drop the stack traces werkzeug prints when a viewer walks away.
+
+    An MJPEG stream is a long-lived response, so every client that closes its
+    tab, locks its phone or loses signal ends it mid-write. Werkzeug logs each
+    one as "Error on request:" with a full traceback, which is a lot of noise
+    for something completely normal, and it buries the faults worth reading.
+    """
+
+    _EXPECTED = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        while exc is not None:
+            if isinstance(exc, self._EXPECTED) or type(exc).__name__ == "SSLError":
+                return False
+            exc = exc.__context__ or exc.__cause__
+        return True
+
+
+def _quieten_client_disconnects() -> None:
+    """Attach the filter to werkzeug's logger, once."""
+    wlog = logging.getLogger("werkzeug")
+    if not any(isinstance(f, _DisconnectFilter) for f in wlog.filters):
+        wlog.addFilter(_DisconnectFilter())
+
+
 def create_app(camera=None, stepper=None, servo=None, display=None,
                detector=None, tracker=None) -> Flask:
     """Create the Flask application.
@@ -39,6 +66,8 @@ def create_app(camera=None, stepper=None, servo=None, display=None,
     app.display = display
     app.detector = detector
     app.tracker = tracker
+
+    _quieten_client_disconnects()
 
     from lillycam.web.routes import bp
     app.register_blueprint(bp)
