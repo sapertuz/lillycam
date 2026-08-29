@@ -413,3 +413,84 @@ def test_stop_survives_a_camera_that_refuses_to_stop(state_dir):
     assert cam.is_streaming is False
     assert cam._cam is None
     assert Stubborn.closed, "the camera was left open after a failed stop"
+
+
+class _StuckCamera:
+    """A camera whose stop_recording never returns, as libcamera does when dead."""
+
+    def __init__(self):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.closed = False
+
+    def stop_recording(self):
+        self.entered.set()
+        self.release.wait(timeout=10)
+
+    def close(self):
+        self.closed = True
+
+
+def test_a_hanging_shutdown_does_not_hold_the_lock(state_dir):
+    """Five /camera/on requests were found stacked behind one stuck stop_stream.
+
+    stop_recording waits for libcamera to hand back its buffers, and on a dead
+    pipeline it never does. Held under the lock, that blocked every later
+    request for good.
+    """
+    from lillycam.camera import Camera
+
+    cam = Camera()
+    stuck = _StuckCamera()
+    cam._cam = stuck
+    cam._streaming = True
+    cam._output = None
+
+    stopper = threading.Thread(target=cam.stop_stream, daemon=True)
+    stopper.start()
+    assert stuck.entered.wait(timeout=5), "stop_recording was never reached"
+
+    got = threading.Event()
+
+    def take_the_lock():
+        with cam._lock:
+            got.set()
+
+    threading.Thread(target=take_the_lock, daemon=True).start()
+    assert got.wait(timeout=5), "the lock is held across the hanging shutdown"
+    assert cam.is_streaming is False, "the camera should report itself off at once"
+    stuck.release.set()
+    stopper.join(timeout=5)
+    assert stuck.closed
+
+
+def test_starting_during_a_stuck_shutdown_fails_fast(state_dir, monkeypatch):
+    """It must answer the request rather than hang: the device is still busy."""
+    from lillycam.camera import Camera
+
+    monkeypatch.setattr(config, "CAMERA_RECOVER_TIMEOUT", 0.3)
+    cam = Camera()
+    stuck = _StuckCamera()
+    cam._cam = stuck
+    cam._streaming = True
+    cam._output = None
+    threading.Thread(target=cam.stop_stream, daemon=True).start()
+    assert stuck.entered.wait(timeout=5)
+
+    with pytest.raises(RuntimeError, match="shutting down"):
+        cam.start_stream()
+    stuck.release.set()
+
+
+def test_a_finished_shutdown_lets_the_camera_start_again(state_dir):
+    from lillycam.camera import Camera
+
+    cam = Camera()
+    stuck = _StuckCamera()
+    stuck.release.set()          # this one stops promptly
+    cam._cam = stuck
+    cam._streaming = True
+    cam._output = None
+    cam.stop_stream()
+    cam._await_teardown()        # returns immediately, nothing in flight
+    assert cam._teardown_at == 0.0

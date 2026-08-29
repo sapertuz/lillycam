@@ -14,6 +14,8 @@ does not support simultaneous stream + full-res still on the Zero W.
 
 import io
 import logging
+import os
+import sys
 import threading
 import time  # for AGC settle delay in capture_still
 from datetime import datetime
@@ -98,6 +100,7 @@ class Camera:
         # not have to pay for them. So when tiling, the roles swap: `main`
         # becomes a big detection-only stream and the MJPEG encoder is attached
         # to `lores`, which carries whatever the viewer actually asked for.
+        self._teardown_at = 0.0  # when the current shutdown began, 0 if none
         self._watchdog: threading.Thread | None = None
         self._watch_stop = threading.Event()
         self._tiled = bool(config.VISION_ENABLED and config.VISION_TILES)
@@ -123,9 +126,8 @@ class Camera:
     def start_stream(self) -> None:
         """Start MJPEG streaming at the configured resolution."""
         from picamera2 import Picamera2
-        from picamera2.encoders import MJPEGEncoder
-        from picamera2.outputs import FileOutput
 
+        self._await_teardown()  # the device is busy until the old object lets go
         with self._lock:
             if self._streaming:
                 return
@@ -374,15 +376,47 @@ class Camera:
             self._encoder = None
             self._lores_size = None
             self._detect_size = None
-            try:
-                cam.stop_recording()
-            except Exception as exc:
-                log.warning("stop_recording failed (%s); closing anyway", exc)
-            try:
-                cam.close()
-            except Exception as exc:
-                log.warning("Closing the camera failed: %s", exc)
-            log.info("Stream stopped")
+            self._teardown_at = time.monotonic()
+        # Outside the lock on purpose. stop_recording() waits for libcamera to
+        # return its buffers and a dead pipeline never does, so holding the lock
+        # across it queued every later /camera/on behind it for good: five of
+        # them were found stacked up in one stack dump.
+        self._teardown(cam)
+
+    def _teardown(self, cam) -> None:
+        """Close a camera that may refuse to close. Never holds the lock."""
+        try:
+            cam.stop_recording()
+        except Exception as exc:
+            log.warning("stop_recording failed (%s); closing anyway", exc)
+        try:
+            cam.close()
+        except Exception as exc:
+            log.warning("Closing the camera failed: %s", exc)
+        finally:
+            with self._lock:
+                self._teardown_at = 0.0
+        log.info("Stream stopped")
+
+    def _await_teardown(self) -> None:
+        """Wait for any in-flight shutdown before opening the camera again.
+
+        The device stays busy until the old object lets go, so starting on top
+        of a shutdown just fails. Raises rather than blocking for ever, so the
+        web request gets an answer it can show.
+        """
+        while True:
+            with self._lock:
+                started = self._teardown_at
+            if not started:
+                return
+            waited = time.monotonic() - started
+            if config.CAMERA_RECOVER_TIMEOUT and waited > config.CAMERA_RECOVER_TIMEOUT:
+                raise RuntimeError(
+                    f"the camera has been shutting down for {waited:.0f}s and is not "
+                    "letting go; the service will restart itself"
+                )
+            time.sleep(0.2)
 
     def _start_watchdog(self) -> None:
         """Watch for a stream that has stopped producing frames.
@@ -403,6 +437,7 @@ class Camera:
 
     def _watch(self) -> None:
         while not self._watch_stop.wait(2.0):
+            self._check_stuck_teardown()
             out, streaming = self._output, self._streaming
             if not streaming or out is None:
                 continue
@@ -422,6 +457,29 @@ class Camera:
                     self.stop_stream()
                 except Exception:
                     pass
+
+    def _check_stuck_teardown(self) -> None:
+        """Restart the service if the camera will not shut down.
+
+        Once libcamera refuses to give the device back there is nothing this
+        process can do about it: every attempt to reopen fails and the appliance
+        is dead until someone intervenes. Exiting hands it to systemd, which has
+        it back in a few seconds. Much better than staying up and useless.
+        """
+        if not config.CAMERA_RECOVER_TIMEOUT:
+            return
+        with self._lock:
+            started = self._teardown_at
+        if not started or (time.monotonic() - started) <= config.CAMERA_RECOVER_TIMEOUT:
+            return
+        log.critical(
+            "The camera has been shutting down for over %.0fs and will not let go. "
+            "Exiting so the service restarts with a clean camera.",
+            config.CAMERA_RECOVER_TIMEOUT,
+        )
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)  # systemd restarts us; a clean shutdown would hang too
 
     def restart(self) -> bool:
         """Re-open the stream so new settings take effect. No-op when off.

@@ -135,6 +135,13 @@ CAMERA_BUFFER_COUNT: int = _int("CAMERA_BUFFER_COUNT", 0)
 # which the camera reports itself on and delivers nothing for ever, which shows
 # up as a black live view that no amount of tapping fixes. 0 disables the watch.
 CAMERA_STALL_TIMEOUT: float = _float("CAMERA_STALL_TIMEOUT", 12.0)
+# Seconds to allow for shutting the camera down. picamera2's stop_recording()
+# waits for libcamera to hand its buffers back, and a dead pipeline never does,
+# so this can hang for good. Past this the camera cannot be recovered inside
+# this process and the service exits, letting systemd restart it clean in a few
+# seconds. 0 disables the escape hatch and lets it hang, which is only useful
+# for debugging.
+CAMERA_RECOVER_TIMEOUT: float = _float("CAMERA_RECOVER_TIMEOUT", 25.0)
 
 # --- Stepper ---
 STEPPER_STEPS_PER_DISPENSE: int = _int("STEPPER_STEPS_PER_DISPENSE", 700)  # 28BYJ-48: 2048 full-steps/rev

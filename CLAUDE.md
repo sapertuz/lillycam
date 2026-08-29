@@ -211,6 +211,16 @@ Summary by subsystem:
 - **`dog` is in `VISION_CLASSES` by default**: this model labels a cat as a dog constantly (on a
   real frame the top box over the cat was "dog" 0.66 with no "cat" box at all). On a camera whose
   only animal is the user's cat, a dog box is her.
+- **Never hold the camera lock across ANYTHING that talks to libcamera** (learned twice, the hard
+  way). Both `capture_array()` and `stop_recording()` block until libcamera answers, and a dead
+  pipeline never answers. The first cost was `capture_detect` holding the lock; the second was
+  `stop_stream`, which a py-spy dump caught red-handed with five `/camera/on` request threads
+  stacked behind one stuck teardown. `stop_stream` now flips the state and grabs the reference
+  under the lock and does the actual teardown outside it, `start_stream` waits for any in-flight
+  teardown and raises rather than queueing for ever, and the watchdog calls `os._exit(1)` after
+  `CAMERA_RECOVER_TIMEOUT` so systemd restarts a process whose camera cannot be recovered. Reach
+  for `py-spy dump --pid` early on this class of bug: it answered in one command what a day of
+  log reading had not.
 - **Never hold the camera lock across a capture** (this cost a day of "the camera is stuck"):
   `capture_array()` blocks until a frame arrives, and when libcamera wedges it blocks *for ever*.
   `capture_detect()` used to hold `Camera._lock` across it, so one stalled pipeline deadlocked
