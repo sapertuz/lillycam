@@ -9,6 +9,30 @@ Target: Raspberry Pi Zero W v1.1, Raspberry Pi OS Lite (32-bit, Trixie/Debian 12
 ## 1. Flash OS
 
 Use Raspberry Pi Imager. Choose **Raspberry Pi OS Lite (32-bit)**.
+
+**Lite matters, and it is easy to get wrong.** The plain "Raspberry Pi OS
+(64-bit)" entry is the desktop image, and the difference is not cosmetic on a
+512MB board: the desktop session costs about 87MB of RAM before LillyCam starts,
+which is enough to push the whole board into swap and make it feel broken. Check
+which one you have with:
+
+```bash
+cat /etc/rpi-issue   # "stage2" is Lite, "stage4" is the desktop image
+```
+
+If you got the desktop image, you do not need to reflash:
+
+```bash
+sudo systemctl set-default multi-user.target
+sudo systemctl disable --now lightdm
+sudo apt purge -y lightdm labwc pcmanfm rpd-wallpaper desktop-base rp-prefapps piwiz 'xserver-xorg*'
+sudo apt autoremove --purge -y
+sudo reboot
+```
+
+Check the `autoremove` list before agreeing to it, and keep `python3-picamera2`,
+`python3-libcamera`, `openssh-server` and anything network related.
+
 In the imager settings (gear icon), configure:
 - Hostname: `lillycam`
 - SSH: enable, use your public key

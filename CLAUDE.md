@@ -243,6 +243,11 @@ Summary by subsystem:
   same cat reported by neighbouring tiles, and the overlay expires boxes on `VISION_OVERLAY_HOLD`
   rather than the longer presence hold, so a sweep does not accumulate boxes from patches looked
   at seconds ago.
+- **Use the Lite image** (this cost real debugging time): the Pro board had been flashed with the
+  desktop image (`/etc/rpi-issue` says `stage4`; Lite says `stage2`). On 512MB that desktop session
+  is about 87MB before LillyCam starts, which is the difference between a board with headroom and
+  one that swaps constantly. Removing it took available memory from ~100MB to ~223MB and swap from
+  347MB to 128MB. `docs/pi-setup.md` has the check and the removal steps.
 - **Memory is the scarce resource on a 512MB board, not CPU**: a triage of the live Pi found it
   swapping hard (347MB of zram used, thousands of pages/s) and feeling unresponsive, while the CPU
   sat mostly idle at 48C with no throttling. The service was 165MB of a 415MB machine that also
