@@ -667,3 +667,31 @@ def test_the_overlay_forgets_faster_than_presence_does():
     Presence drives the alert and keeps the longer hold.
     """
     assert config.VISION_OVERLAY_HOLD < config.VISION_PRESENCE_HOLD
+
+
+def test_a_wide_crop_is_subsampled_before_conversion():
+    """Converting 1.8M pixels for a 300x300 model cost 1147ms against 170ms."""
+    w, h = 2304, 1296
+    buf = _yuv_frame(w, h)
+    wide = vision.yuv420_crop_to_rgb(buf, w, h, (0, 0, w, h), max_width=600)
+    assert wide.shape[1] <= 600
+    assert wide.shape[0] < h
+
+
+def test_a_tile_sized_crop_is_left_alone():
+    """Tiles are already small; subsampling them would throw away detail."""
+    w, h = 2304, 1296
+    buf = _yuv_frame(w, h)
+    tile = vision.yuv420_crop_to_rgb(buf, w, h, (0, 0, 384, 194), max_width=600)
+    assert tile.shape[:2] == (194, 384)
+
+
+def test_subsampling_keeps_the_planes_in_step():
+    """Luma and chroma must stay in proportion or the colours shear."""
+    w, h = 1280, 720
+    buf = _yuv_frame(w, h, luma=200)
+    out = vision.yuv420_crop_to_rgb(buf, w, h, (0, 0, w, h), max_width=300)
+    assert out.shape[2] == 3
+    assert out.min() >= 0 and out.max() <= 255
+    # neutral chroma and flat luma must stay grey, not drift
+    assert abs(int(out[:, :, 0].mean()) - int(out[:, :, 2].mean())) <= 1

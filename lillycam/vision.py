@@ -164,22 +164,32 @@ def yuv420_to_rgb(arr: np.ndarray, width: int, height: int) -> np.ndarray:
 
 
 def yuv420_crop_to_rgb(arr: np.ndarray, width: int, height: int,
-                       box: tuple[int, int, int, int]) -> np.ndarray:
+                       box: tuple[int, int, int, int],
+                       max_width: int | None = None) -> np.ndarray:
     """Convert one rectangle of a YUV420 buffer, without touching the rest.
 
     A tile sweep only ever looks at a small patch of a big frame, and
-    converting the whole 2304x1296 buffer to RGB every tick would cost far more
-    than the inference does. Coordinates are snapped to even numbers because
-    the chroma planes are half resolution.
+    converting the whole 2304x1296 buffer would cost far more than the
+    inference does. Coordinates are snapped to even numbers because the chroma
+    planes are half resolution.
+
+    `max_width` subsamples anything wider before the colour conversion. The
+    result is going to a 300x300 model, so converting a 2304px-wide region pixel
+    by pixel is wasted work: the periodic whole-frame look cost 1147ms that way
+    against 170ms for a tile, all of it in conversion and resizing.
     """
     x0, y0, x1, y1 = (v // 2 * 2 for v in box)
     x1, y1 = max(x1, x0 + 2), max(y1, y0 + 2)
     y, u, v = yuv420_planes(arr, width, height)
-    return yuv_to_rgb(
-        y[y0:y1, x0:x1],
-        u[y0 // 2:y1 // 2, x0 // 2:x1 // 2],
-        v[y0 // 2:y1 // 2, x0 // 2:x1 // 2],
-    )
+    yc = y[y0:y1, x0:x1]
+    uc = u[y0 // 2:y1 // 2, x0 // 2:x1 // 2]
+    vc = v[y0 // 2:y1 // 2, x0 // 2:x1 // 2]
+    if max_width and yc.shape[1] > max_width:
+        # Same step on luma and chroma keeps the planes in proportion, so the
+        # upsampling in yuv_to_rgb still lines up.
+        step = int(math.ceil(yc.shape[1] / max_width))
+        yc, uc, vc = yc[::step, ::step], uc[::step, ::step], vc[::step, ::step]
+    return yuv_to_rgb(yc, uc, vc)
 
 
 def resize_nn(img: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
@@ -538,7 +548,10 @@ class Detector:
             return
 
         t0 = time.monotonic()
-        dets = self._infer(yuv420_crop_to_rgb(buf, width, height, crop))
+        # Twice the model's input is plenty of detail for it; beyond that the
+        # conversion and resize are pure cost.
+        rgb = yuv420_crop_to_rgb(buf, width, height, crop, max_width=self._input_size[0] * 2)
+        dets = self._infer(rgb)
         infer_ms = (time.monotonic() - t0) * 1000
         # A box filling its tile says "something in this crop" and nothing about
         # where, so it is noise on the overlay. The wide look is exempt.

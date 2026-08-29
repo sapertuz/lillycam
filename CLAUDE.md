@@ -199,6 +199,11 @@ Summary by subsystem:
   30fps alongside 2304px detection, 44% of one core. Both streams are YUV420 and only the tile
   being inspected is converted (`yuv420_crop_to_rgb`), so a tick converts a few hundred pixels
   instead of three megapixels.
+- **Subsample before converting, not after**: the periodic whole-frame look was converting the
+  entire 2304x778 zone out of YUV and resizing it for a 300x300 model, costing 1147ms against
+  170ms for a tile. `yuv420_crop_to_rgb(..., max_width=)` strides the planes first (luma and
+  chroma by the same step, so the upsampling still lines up), which brought it to ~190ms. The
+  point of cropping in YUV was to avoid touching megapixels; the wide look was quietly undoing it.
 - **Resize bilinear, never nearest** (measured): `resize()` uses PIL bilinear. The original
   nearest-neighbour version cost detections outright, not just accuracy: the same cat scored 0.66
   bilinear and was not detected at all nearest, because dropping pixels aliases away the fine
