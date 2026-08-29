@@ -98,6 +98,8 @@ class Camera:
         # not have to pay for them. So when tiling, the roles swap: `main`
         # becomes a big detection-only stream and the MJPEG encoder is attached
         # to `lores`, which carries whatever the viewer actually asked for.
+        self._watchdog: threading.Thread | None = None
+        self._watch_stop = threading.Event()
         self._tiled = bool(config.VISION_ENABLED and config.VISION_TILES)
         # Without tiling, `lores` is a small extra stream just for the detector.
         self._want_lores = config.VISION_ENABLED and not self._tiled
@@ -127,28 +129,49 @@ class Camera:
         with self._lock:
             if self._streaming:
                 return
-            self._cam = Picamera2()
-            self._cam.configure(self._build_stream_config(self._cam))
-            self._full_crop = self._sensor_crop(self._cam)
-            self._lores_size = self._actual_lores_size(self._cam)
-            self._output = _StreamOutput()
-            self._encoder = MJPEGEncoder()
-            self._cam.options["quality"] = stream_settings.quality
-            # name= picks which stream the encoder consumes. When tiling, that
-            # is lores; otherwise the encoder takes main as usual.
-            self._cam.start_recording(
-                self._encoder, FileOutput(self._output), name="lores" if self._tiled else None
-            )
-            self._streaming = True
-            self._apply_zoom()  # re-arm the crop the user had before a stop/start
-            log.info(
-                "Stream started: %dx%d @ %dfps q=%d%s",
-                stream_settings.width,
-                stream_settings.height,
-                stream_settings.fps,
-                stream_settings.quality,
-                " (+lores for vision)" if self._want_lores else "",
-            )
+            cam = Picamera2()
+            try:
+                self._start_locked(cam)
+            except Exception:
+                # Never leave a camera object open on a failed start: the device
+                # stays busy and every later attempt fails too.
+                self._streaming = False
+                self._cam = self._output = self._encoder = None
+                try:
+                    cam.close()
+                except Exception:
+                    pass
+                raise
+            return
+
+    def _start_locked(self, cam) -> None:
+        """Configure and start `cam`. Caller holds the lock and cleans up on error."""
+        from picamera2.encoders import MJPEGEncoder
+        from picamera2.outputs import FileOutput
+
+        self._cam = cam
+        self._cam.configure(self._build_stream_config(self._cam))
+        self._full_crop = self._sensor_crop(self._cam)
+        self._lores_size = self._actual_lores_size(self._cam)
+        self._output = _StreamOutput()
+        self._encoder = MJPEGEncoder()
+        self._cam.options["quality"] = stream_settings.quality
+        # name= picks which stream the encoder consumes. When tiling, that
+        # is lores; otherwise the encoder takes main as usual.
+        self._cam.start_recording(
+            self._encoder, FileOutput(self._output), name="lores" if self._tiled else None
+        )
+        self._streaming = True
+        self._start_watchdog()
+        self._apply_zoom()  # re-arm the crop the user had before a stop/start
+        log.info(
+            "Stream started: %dx%d @ %dfps q=%d%s",
+            stream_settings.width,
+            stream_settings.height,
+            stream_settings.fps,
+            stream_settings.quality,
+            " (+lores for vision)" if self._want_lores else "",
+        )
 
     @staticmethod
     def widest_sensor_mode(modes: list[dict], want: tuple[int, int]) -> tuple[int, int] | None:
@@ -342,14 +365,63 @@ class Camera:
             self._streaming = False
             if self._output is not None:
                 self._output.close_stream()  # wake any /stream generator waiting
-            self._cam.stop_recording()
-            self._cam.close()
+            cam = self._cam
+            # Clear the state first, then tear the camera down. A stop_recording
+            # that raises on a sick pipeline must not leave a half-open camera
+            # behind, or the next start finds the device busy and never recovers.
             self._cam = None
             self._output = None
             self._encoder = None
             self._lores_size = None
             self._detect_size = None
+            try:
+                cam.stop_recording()
+            except Exception as exc:
+                log.warning("stop_recording failed (%s); closing anyway", exc)
+            try:
+                cam.close()
+            except Exception as exc:
+                log.warning("Closing the camera failed: %s", exc)
             log.info("Stream stopped")
+
+    def _start_watchdog(self) -> None:
+        """Watch for a stream that has stopped producing frames.
+
+        libcamera can wedge ("Camera frontend has timed out"), after which the
+        camera claims to be on and never delivers another frame. Nothing else
+        notices: the encoder is silent, the web UI shows a black rectangle with
+        a LIVE badge, and the only cure was restarting the service. This spots
+        the silence and rebuilds the stream.
+        """
+        if not config.CAMERA_STALL_TIMEOUT or self._watchdog is not None:
+            return
+        self._watch_stop.clear()
+        self._watchdog = threading.Thread(target=self._watch, name="camera-watchdog", daemon=True)
+        self._watchdog.start()
+        log.info("Stall watchdog armed: restarting the stream after %.0fs without a frame",
+                 config.CAMERA_STALL_TIMEOUT)
+
+    def _watch(self) -> None:
+        while not self._watch_stop.wait(2.0):
+            out, streaming = self._output, self._streaming
+            if not streaming or out is None:
+                continue
+            age = time.monotonic() - out.last_at
+            if age < config.CAMERA_STALL_TIMEOUT:
+                continue
+            log.error(
+                "No frame for %.0fs: the camera pipeline has stalled. Restarting the stream.", age
+            )
+            try:
+                self.restart()
+            except Exception as exc:
+                log.error("Could not restart the stalled stream: %s", exc)
+                # Leave it stopped rather than pretending: the UI can then show
+                # the camera as off and the next wake gets a clean start.
+                try:
+                    self.stop_stream()
+                except Exception:
+                    pass
 
     def restart(self) -> bool:
         """Re-open the stream so new settings take effect. No-op when off.
@@ -383,15 +455,14 @@ class Camera:
         Shape is `(height * 3 // 2, width)`: the luma plane followed by the
         half-resolution chroma planes. See `lillycam.vision.yuv420_to_rgb`.
         """
-        # Held across the grab so stop_stream cannot close the camera mid-capture.
-        with self._lock:
-            if not self._streaming or self._cam is None or not self._want_lores:
-                return None
-            try:
-                return self._cam.capture_array("lores")
-            except Exception as exc:
-                log.debug("lores capture failed: %s", exc)
-                return None
+        cam, ok = self._cam, self._streaming and self._want_lores
+        if cam is None or not ok:
+            return None
+        try:
+            return cam.capture_array("lores")
+        except Exception as exc:  # the stream may have stopped under us
+            log.debug("lores capture failed: %s", exc)
+            return None
 
     def detect_width(self) -> int | None:
         """Width the detector's frames are read at, once streaming."""
@@ -407,18 +478,24 @@ class Camera:
         `lores` stream. Either way the buffer is planar YUV420 and the caller
         converts only the piece it needs.
         """
-        with self._lock:
-            if not self._streaming or self._cam is None:
-                return None
-            name = "main" if self._tiled else ("lores" if self._want_lores else None)
-            size = self._detect_size if self._tiled else self._lores_size
-            if name is None or size is None:
-                return None
-            try:
-                return (self._cam.capture_array(name), size[0], size[1])
-            except Exception as exc:
-                log.debug("%s capture failed: %s", name, exc)
-                return None
+        # Deliberately NOT holding self._lock. capture_array blocks until a frame
+        # arrives, and when the pipeline dies it blocks forever: holding the lock
+        # across it deadlocked every later stop_stream, start_stream and zoom, so
+        # the camera reported itself on for good and nothing could turn it off.
+        # Reading the references once is enough; a stream that stops underneath
+        # makes capture_array raise, which is handled.
+        cam, streaming = self._cam, self._streaming
+        if cam is None or not streaming:
+            return None
+        name = "main" if self._tiled else ("lores" if self._want_lores else None)
+        size = self._detect_size if self._tiled else self._lores_size
+        if name is None or size is None:
+            return None
+        try:
+            return (cam.capture_array(name), size[0], size[1])
+        except Exception as exc:
+            log.debug("%s capture failed: %s", name, exc)
+            return None
 
     def capture_still(self) -> Path:
         """Capture a full-resolution still.
@@ -471,7 +548,11 @@ class Camera:
 
     def close(self) -> None:
         """Release camera resources."""
+        self._watch_stop.set()
         self.stop_stream()
+        watchdog, self._watchdog = self._watchdog, None
+        if watchdog is not None:
+            watchdog.join(timeout=3.0)
 
 
 class _StreamOutput(io.BufferedIOBase):
@@ -485,6 +566,7 @@ class _StreamOutput(io.BufferedIOBase):
     def __init__(self) -> None:
         self.frame: bytes = b""
         self.seq: int = 0
+        self.last_at: float = time.monotonic()
         self._closed = False
         self._cond = threading.Condition()
 
@@ -493,6 +575,7 @@ class _StreamOutput(io.BufferedIOBase):
             with self._cond:
                 self.frame = buf
                 self.seq += 1
+                self.last_at = time.monotonic()
                 self._cond.notify_all()
         return len(buf)
 

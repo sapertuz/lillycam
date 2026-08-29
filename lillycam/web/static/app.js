@@ -212,9 +212,20 @@ window.addEventListener("pageshow", (e) => {
   if (e.persisted && camOn && haveControl) attachStream();
 });
 
+let stalls = 0;
 setInterval(() => {
   if (!camOn || !haveControl || document.hidden || !lastFrameAt) return;
-  if (Date.now() - lastFrameAt > 8000) attachStream();
+  if (Date.now() - lastFrameAt <= 8000) { stalls = 0; return; }
+  stalls++;
+  attachStream();
+  // Re-attaching fixes a dropped connection. If it keeps failing the trouble is
+  // at the Pi's end, so re-sync and say so instead of leaving a black rectangle
+  // with a LIVE badge on it.
+  if (stalls >= 3) {
+    stalls = 0;
+    camNote("No video from LillyCam; retrying");
+    initController();
+  }
 }, 4000);
 
 // Sync camera state from the server once we hold control.
@@ -228,14 +239,40 @@ function initController() {
 camToggle.addEventListener("click", async () => {
   camToggle.disabled = true;
   try {
-    const res = await fetch(camOn ? "/camera/off" : "/camera/on", { method: "POST" });
-    const d = await res.json();
-    if (res.ok) { camOn = !!d.on; renderCam(); }
-  } catch {
-    /* leave UI as-is on network error */
+    // Don't wait forever: if the Pi is wedged the request never answers, and a
+    // button that silently does nothing is impossible to tell from a dead app.
+    const res = await fetch(camOn ? "/camera/off" : "/camera/on", {
+      method: "POST",
+      signal: AbortSignal.timeout(8000),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (res.ok) {
+      camOn = !!d.on;
+      renderCam();
+    } else if (res.status === 423) {
+      showLocked("LillyCam is in use", "Another device took control of Lilly.");
+    } else {
+      // Say so, and take the Pi's word for the real state rather than guessing.
+      camNote(d.error || `The camera did not respond (${res.status})`);
+      initController();
+    }
+  } catch (e) {
+    camNote(e.name === "TimeoutError" ? "The camera is not responding" : "Network error");
+    initController();
   }
   camToggle.disabled = false;
 });
+
+// A brief line under the wake button. The camera controls had no way at all to
+// report a failure, so a wedged Pi looked exactly like an unresponsive app.
+let camNoteTimer = null;
+function camNote(text) {
+  const el = document.getElementById("cam-note");
+  if (!el) return;
+  el.textContent = text;
+  clearTimeout(camNoteTimer);
+  camNoteTimer = setTimeout(() => { el.textContent = ""; }, 6000);
+}
 
 // --- Dispense ---
 const btnDispense = document.getElementById("btn-dispense");

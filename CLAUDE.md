@@ -206,6 +206,22 @@ Summary by subsystem:
 - **`dog` is in `VISION_CLASSES` by default**: this model labels a cat as a dog constantly (on a
   real frame the top box over the cat was "dog" 0.66 with no "cat" box at all). On a camera whose
   only animal is the user's cat, a dog box is her.
+- **Never hold the camera lock across a capture** (this cost a day of "the camera is stuck"):
+  `capture_array()` blocks until a frame arrives, and when libcamera wedges it blocks *for ever*.
+  `capture_detect()` used to hold `Camera._lock` across it, so one stalled pipeline deadlocked
+  every subsequent `stop_stream`, `start_stream` and zoom: the camera reported itself on
+  permanently, Snooze did nothing, the log filled with "No controller connected; turning camera
+  off" that was never followed by "Stream stopped", and only restarting the service cleared it.
+  The captures now read `self._cam` once and call outside the lock; a stream that stops underneath
+  makes `capture_array` raise, which is handled. `start_stream`/`stop_stream` are also
+  exception-safe now: they always close the camera and null the reference, because a half-open
+  camera leaves the device busy and no later start can succeed.
+- **A stalled pipeline heals itself**: libcamera drops into "Camera frontend has timed out" and
+  then delivers nothing while still claiming to be on. `_StreamOutput` timestamps each frame and a
+  watchdog thread restarts the stream after `CAMERA_STALL_TIMEOUT` (12s) of silence. The web UI
+  also stopped failing silently: the wake/snooze button has an 8s timeout, reports the failure in
+  a line under it, and re-syncs from the Pi, because a button that does nothing is
+  indistinguishable from a dead app.
 - **Do not lower `CAMERA_BUFFER_COUNT`** (regression, already paid for once): trimming picamera2's
   per-stream buffers from 6 to 3 to save memory starved the libcamera pipeline. It logged
   `Camera frontend has timed out!`, the camera reported itself on, no frame was ever delivered,

@@ -1,6 +1,7 @@
 """Tests for runtime stream settings (presets, validation, persistence)."""
 
 import json
+import threading
 
 import pytest
 
@@ -305,3 +306,110 @@ def test_a_buffer_count_of_zero_leaves_it_to_picamera2(state_dir, monkeypatch):
     monkeypatch.setattr("lillycam.camera.stream_settings", settings_mod.StreamSettings())
     monkeypatch.setattr(config, "CAMERA_BUFFER_COUNT", 0)
     assert "buffer_count" not in Camera()._build_stream_config(_FakePicam())
+
+
+# --- a wedged camera must not wedge everything else ---
+
+class _HangingPicam(_FakePicam):
+    """A camera whose capture never returns, as a stalled pipeline behaves."""
+
+    def __init__(self):
+        super().__init__()
+        self.blocked = threading.Event()
+        self.released = threading.Event()
+
+    def capture_array(self, name):
+        self.blocked.set()
+        self.released.wait(timeout=10)   # "for ever", from the caller's view
+        return "frame"
+
+    def camera_configuration(self):
+        return {"main": {"size": (1280, 720)}, "lores": None}
+
+
+def test_a_blocked_capture_does_not_freeze_the_camera(state_dir, monkeypatch):
+    """This is the deadlock that made the camera impossible to turn off.
+
+    capture_array blocks for ever on a stalled pipeline. Held under the camera
+    lock, it blocked every later stop_stream, so the camera reported itself on
+    permanently and Snooze did nothing.
+    """
+    from lillycam.camera import Camera
+
+    monkeypatch.setattr(config, "VISION_ENABLED", True)
+    monkeypatch.setattr(config, "VISION_TILES", 9)
+
+    cam = Camera()
+    hung = _HangingPicam()
+    cam._cam = hung
+    cam._streaming = True
+    cam._tiled = True
+    cam._detect_size = (2304, 1296)
+
+    grabber = threading.Thread(target=cam.capture_detect, daemon=True)
+    grabber.start()
+    assert hung.blocked.wait(timeout=5), "the capture never started"
+
+    # With the capture still blocked, the lock must be free for other work.
+    got = threading.Event()
+
+    def take_the_lock():
+        with cam._lock:
+            got.set()
+
+    t = threading.Thread(target=take_the_lock, daemon=True)
+    t.start()
+    assert got.wait(timeout=5), "the camera lock is held by the blocked capture"
+    hung.released.set()
+    grabber.join(timeout=5)
+
+
+def test_a_failed_start_closes_the_camera(state_dir, monkeypatch):
+    """A half-open camera leaves the device busy and never recovers."""
+    from lillycam.camera import Camera
+
+    class Boom(_FakePicam):
+        closed = False
+
+        def configure(self, cfg):
+            raise RuntimeError("no sensor")
+
+        def close(self):
+            Boom.closed = True
+
+    cam = Camera()
+    monkeypatch.setattr("lillycam.camera.Camera._build_stream_config", lambda self, c: {})
+    import sys
+    from unittest.mock import MagicMock
+
+    fake_pc2 = MagicMock()
+    fake_pc2.Picamera2 = Boom
+    monkeypatch.setitem(sys.modules, "picamera2", fake_pc2)
+
+    with pytest.raises(RuntimeError):
+        cam.start_stream()
+    assert Boom.closed, "a failed start left the camera object open"
+    assert cam._cam is None and cam.is_streaming is False
+
+
+def test_stop_survives_a_camera_that_refuses_to_stop(state_dir):
+    """stop_recording can raise on a sick pipeline; state must still come clean."""
+    from lillycam.camera import Camera
+
+    class Stubborn:
+        closed = False
+
+        def stop_recording(self):
+            raise RuntimeError("pipeline is gone")
+
+        def close(self):
+            Stubborn.closed = True
+
+    cam = Camera()
+    cam._cam = Stubborn()
+    cam._streaming = True
+    cam._output = None
+    cam.stop_stream()
+    assert cam.is_streaming is False
+    assert cam._cam is None
+    assert Stubborn.closed, "the camera was left open after a failed stop"

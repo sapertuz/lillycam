@@ -130,6 +130,11 @@ ZOOM_MAX: float = _float("ZOOM_MAX", 8.0)
 # black live view. A stalled camera is far worse than the memory it saves, so
 # this is opt-in and wants testing on the actual hardware before being lowered.
 CAMERA_BUFFER_COUNT: int = _int("CAMERA_BUFFER_COUNT", 0)
+# Seconds without an encoded frame before the stream is assumed dead and
+# restarted. libcamera can drop into "Camera frontend has timed out", after
+# which the camera reports itself on and delivers nothing for ever, which shows
+# up as a black live view that no amount of tapping fixes. 0 disables the watch.
+CAMERA_STALL_TIMEOUT: float = _float("CAMERA_STALL_TIMEOUT", 12.0)
 
 # --- Stepper ---
 STEPPER_STEPS_PER_DISPENSE: int = _int("STEPPER_STEPS_PER_DISPENSE", 700)  # 28BYJ-48: 2048 full-steps/rev
